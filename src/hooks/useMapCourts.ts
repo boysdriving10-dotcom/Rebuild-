@@ -49,6 +49,23 @@ function diagPins(courts: Court[]): string {
   return `${courts.length} ${shown}${extra}`;
 }
 
+function diagIds(courts: Court[]): string {
+  if (courts.length === 0) return '0';
+  const shown = courts.slice(0, 6).map((court) => court.id).join(' ');
+  const extra = courts.length > 6 ? ` +${courts.length - 6}` : '';
+  return `${courts.length} ${shown}${extra}`;
+}
+
+/** Lead with source and conclusion so the clipped on-screen box still shows them. */
+function diagOnScreen(fetchLine: string, conclusion: string): string {
+  const search = /^s\d+/.exec(fetchLine)?.[0] ?? '';
+  const src = /src=\S+/.exec(fetchLine)?.[0] ?? '';
+  const abort = /abort=\d/.exec(fetchLine)?.[0] ?? '';
+  const rows = /rows=-?\d+/.exec(fetchLine)?.[0] ?? '';
+  const head = [search, src, abort, rows, conclusion].filter(Boolean).join(' ');
+  return fetchLine ? `${head} | ${fetchLine}` : head;
+}
+
 function diagBox(bbox: BBox): string {
   return `${diagCoord(bbox.south)},${diagCoord(bbox.west)},${diagCoord(bbox.north)},${diagCoord(bbox.east)}`;
 }
@@ -202,8 +219,10 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       } else {
         setError(null);
       }
-      const line =
-        `${diagFetchRef.current} apply in=${diagPins(verified)} next=${diagPins(next)} ref=${courtsRef.current.length}`.trim();
+      const line = `${diagOnScreen(
+        diagFetchRef.current,
+        `next=${diagIds(next)} ref=${courtsRef.current.length}`
+      )} in=${diagPins(verified)} next=${diagPins(next)}`;
       console.log(`[courts-diag] ${line}`);
       setDiag(line);
     },
@@ -301,7 +320,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     });
 
     if (fetchAborted) {
-      const line = `${diagFetchRef.current} apply=-`;
+      const line = diagOnScreen(diagFetchRef.current, 'apply=-');
       console.log(`[courts-diag] ${line}`);
       setDiag(line);
       loadingRef.current = false;
@@ -334,7 +353,10 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         setCourts([]);
         setError(showDiag ? withCourtLoadDiag(dbResult.error, 'db') : dbResult.error);
       }
-      const line = `${diagFetchRef.current} apply=db-fail next=${diagPins(courtsRef.current)} ref=${courtsRef.current.length}`;
+      const line = diagOnScreen(
+        diagFetchRef.current,
+        `apply=db-fail next=${diagIds(courtsRef.current)} ref=${courtsRef.current.length}`
+      );
       console.log(`[courts-diag] ${line}`);
       setDiag(line);
     }
@@ -413,7 +435,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
                 rows: refreshed.ok ? refreshed.data : [],
               });
               if (refreshAborted || !refreshed.ok) {
-                const line = `${diagFetchRef.current} apply=-`;
+                const line = diagOnScreen(diagFetchRef.current, 'apply=-');
                 console.log(`[courts-diag] ${line}`);
                 setDiag(line);
               }
