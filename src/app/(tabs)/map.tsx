@@ -1,5 +1,7 @@
+import Constants from 'expo-constants';
 import * as Location from 'expo-location';
 import { router } from 'expo-router';
+import * as Updates from 'expo-updates';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -15,7 +17,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { CourtDetailContent } from '@/components/CourtDetailContent';
 import { BottomSheet } from '@/components/ui/BottomSheet';
-import { Colors, FontSize, Radius, Spacing } from '@/constants/theme';
+import { Colors, Fonts, FontSize, Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
 import { useGames } from '@/context/GamesContext';
 import { DEFAULT_REGION } from '@/data/mock';
@@ -39,6 +41,16 @@ export function isMeaningfulMapRegionChange(from: Region, to: Region): boolean {
     Math.abs(to.latitudeDelta - from.latitudeDelta) >= from.latitudeDelta * 0.15 ||
     Math.abs(to.longitudeDelta - from.longitudeDelta) >= from.longitudeDelta * 0.15;
   return centerMoved || zoomChanged;
+}
+
+/** Build and update identity for the temporary on-screen court diagnostic. */
+function mapBundleDiag(): string {
+  const iosBuild = Constants.platform?.ios?.buildNumber ?? '-';
+  const created =
+    Updates.createdAt instanceof Date
+      ? Updates.createdAt.toISOString().replace(/\.\d{3}Z$/, 'Z')
+      : '-';
+  return `b=${iosBuild} emb=${Updates.isEmbeddedLaunch ? 1 : 0} rt=${Updates.runtimeVersion ?? '-'} ch=${Updates.channel ?? '-'} upd=${Updates.updateId ?? '-'} at=${created}`;
 }
 
 export default function MapScreen() {
@@ -72,6 +84,7 @@ export default function MapScreen() {
     loading,
     error,
     zoomedOut,
+    diag,
     retry,
     onRegionChangeComplete,
   } = useMapCourts(DEFAULT_REGION);
@@ -230,6 +243,19 @@ export default function MapScreen() {
     Alert.alert('Joined Game', `You're in for ${game.courtName} at ${game.time}.`);
   };
 
+  const bundleLine = mapBundleDiag();
+  const emptyOnScreen =
+    hasSearchedCourts && !loading && !error && !zoomedOut && courts.length === 0;
+  const screenLine = `len=${courts.length} empty=${emptyOnScreen ? 1 : 0} searched=${hasSearchedCourts ? 1 : 0} load=${loading ? 1 : 0} zoom=${zoomedOut ? 1 : 0} err=${error ? 1 : 0}`;
+
+  useEffect(() => {
+    console.log(`[courts-diag] bundle ${bundleLine}`);
+  }, [bundleLine]);
+
+  useEffect(() => {
+    console.log(`[courts-diag] screen ${screenLine}`);
+  }, [screenLine]);
+
   return (
     <View style={styles.root}>
       <MapView
@@ -349,6 +375,21 @@ export default function MapScreen() {
           </View>
         </View>
       ) : null}
+
+      <View
+        pointerEvents="none"
+        style={[
+          styles.diag,
+          { bottom: Math.max(insets.bottom, 4), right: locationStatus === 'granted' && userCoord ? 64 : 8 },
+        ]}>
+        <Text style={styles.diagText}>
+          {bundleLine}
+          {'\n'}
+          {screenLine}
+          {'\n'}
+          {diag || 'diag: waiting'}
+        </Text>
+      </View>
 
       {locationStatus === 'granted' && userCoord ? (
         <Pressable
@@ -542,6 +583,23 @@ const styles = StyleSheet.create({
     elevation: 4,
     width: 48,
     zIndex: 10,
+  },
+  diag: {
+    backgroundColor: 'rgba(0, 0, 0, 0.82)',
+    borderRadius: Radius.sm,
+    left: 8,
+    maxHeight: 78,
+    overflow: 'hidden',
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    position: 'absolute',
+    zIndex: 12,
+  },
+  diagText: {
+    color: Colors.textSecondary,
+    fontFamily: Fonts.mono,
+    fontSize: 10,
+    lineHeight: 13,
   },
   recenterIcon: {
     color: Colors.accent,

@@ -33,6 +33,54 @@ function courtsInBBox(courts: Court[], bbox: BBox): Court[] {
   );
 }
 
+/** Temporary map diagnostic. Court ids and rounded coordinates only. */
+function diagCoord(value: number): string {
+  return value.toFixed(4);
+}
+
+function diagPin(court: Court): string {
+  return `${court.id}@${diagCoord(court.latitude)},${diagCoord(court.longitude)}`;
+}
+
+function diagPins(courts: Court[]): string {
+  if (courts.length === 0) return '0';
+  const shown = courts.slice(0, 6).map(diagPin).join(' ');
+  const extra = courts.length > 6 ? ` +${courts.length - 6}` : '';
+  return `${courts.length} ${shown}${extra}`;
+}
+
+function diagIds(courts: Court[]): string {
+  if (courts.length === 0) return '0';
+  const shown = courts.slice(0, 6).map((court) => court.id).join(' ');
+  const extra = courts.length > 6 ? ` +${courts.length - 6}` : '';
+  return `${courts.length} ${shown}${extra}`;
+}
+
+/** Lead with source and conclusion so the clipped on-screen box still shows them. */
+function diagOnScreen(fetchLine: string, conclusion: string): string {
+  const search = /^s\d+/.exec(fetchLine)?.[0] ?? '';
+  const src = /src=\S+/.exec(fetchLine)?.[0] ?? '';
+  const abort = /abort=\d/.exec(fetchLine)?.[0] ?? '';
+  const rows = /rows=-?\d+/.exec(fetchLine)?.[0] ?? '';
+  const head = [search, src, abort, rows, conclusion].filter(Boolean).join(' ');
+  return fetchLine ? `${head} | ${fetchLine}` : head;
+}
+
+function diagBox(bbox: BBox): string {
+  return `${diagCoord(bbox.south)},${diagCoord(bbox.west)},${diagCoord(bbox.north)},${diagCoord(bbox.east)}`;
+}
+
+function diagFetchLine(input: {
+  searchId: number;
+  source: 'db' | 'refresh';
+  aborted: boolean;
+  bbox: BBox;
+  ok: boolean;
+  rows: Court[];
+}): string {
+  return `s${input.searchId} abort=${input.aborted ? 1 : 0} src=${input.source} box=${diagBox(input.bbox)} ok=${input.ok ? 1 : 0} rows=${input.ok ? input.rows.length : -1} ${input.ok ? diagPins(input.rows) : ''}`.trim();
+}
+
 const DEBOUNCE_MS = 500;
 const VERIFIED_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -118,6 +166,8 @@ export type MapCourtsState = {
   loading: boolean;
   error: string | null;
   zoomedOut: boolean;
+  /** Temporary on-screen trace. Court ids and rounded coordinates only. */
+  diag: string;
   retry: () => void;
   onRegionChangeComplete: (region: Region) => void;
 };
@@ -142,6 +192,8 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [zoomedOut, setZoomedOut] = useState(false);
+  const [diag, setDiag] = useState('');
+  const diagFetchRef = useRef('');
 
   const regionRef = useRef(_initialRegion);
   const courtsRef = useRef<Court[]>([]);
@@ -167,6 +219,12 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       } else {
         setError(null);
       }
+      const line = `${diagOnScreen(
+        diagFetchRef.current,
+        `next=${diagIds(next)} ref=${courtsRef.current.length}`
+      )} in=${diagPins(verified)} next=${diagPins(next)}`;
+      console.log(`[courts-diag] ${line}`);
+      setDiag(line);
     },
     []
   );
@@ -177,6 +235,9 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     if (isRegionTooZoomedOut(region)) {
       setZoomedOut(true);
       setError(null);
+      const line = `src=zoom box=${diagBox(regionToBBox(region))}`;
+      console.log(`[courts-diag] ${line}`);
+      setDiag(line);
       return;
     }
 
@@ -214,6 +275,9 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       courtsRef.current = next;
       setCourts(next);
       setError(null);
+      const line = `s${searchIdRef.current} src=cache box=${diagBox(bboxNow)} next=${diagPins(next)} ref=${courtsRef.current.length}`;
+      console.log(`[courts-diag] ${line}`);
+      setDiag(line);
     }
 
     if (
@@ -245,8 +309,20 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
     // 1) Load verified courts from public.courts (primary map source).
     const dbResult = await fetchCourtsInBounds(bbox);
+    const fetchAborted = searchId !== searchIdRef.current || controller.signal.aborted;
+    diagFetchRef.current = diagFetchLine({
+      searchId,
+      source: 'db',
+      aborted: fetchAborted,
+      bbox,
+      ok: dbResult.ok,
+      rows: dbResult.ok ? dbResult.data : [],
+    });
 
-    if (searchId !== searchIdRef.current || controller.signal.aborted) {
+    if (fetchAborted) {
+      const line = diagOnScreen(diagFetchRef.current, 'apply=-');
+      console.log(`[courts-diag] ${line}`);
+      setDiag(line);
       loadingRef.current = false;
       setLoading(false);
       return;
@@ -277,6 +353,12 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         setCourts([]);
         setError(showDiag ? withCourtLoadDiag(dbResult.error, 'db') : dbResult.error);
       }
+      const line = diagOnScreen(
+        diagFetchRef.current,
+        `apply=db-fail next=${diagIds(courtsRef.current)} ref=${courtsRef.current.length}`
+      );
+      console.log(`[courts-diag] ${line}`);
+      setDiag(line);
     }
 
     // End primary loading so the map is usable before optional discovery.
@@ -343,6 +425,20 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
               // Show each batch as it lands so a dense city is not stuck at the first 40.
               const refreshed = await fetchCourtsInBounds(bbox);
+              const refreshAborted = controller.signal.aborted || searchId !== searchIdRef.current;
+              diagFetchRef.current = diagFetchLine({
+                searchId,
+                source: 'refresh',
+                aborted: refreshAborted,
+                bbox,
+                ok: refreshed.ok,
+                rows: refreshed.ok ? refreshed.data : [],
+              });
+              if (refreshAborted || !refreshed.ok) {
+                const line = diagOnScreen(diagFetchRef.current, 'apply=-');
+                console.log(`[courts-diag] ${line}`);
+                setDiag(line);
+              }
               if (
                 refreshed.ok &&
                 !controller.signal.aborted &&
@@ -409,6 +505,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     loading,
     error,
     zoomedOut,
+    diag,
     retry,
     onRegionChangeComplete,
   };
