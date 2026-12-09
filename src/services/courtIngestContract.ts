@@ -119,3 +119,57 @@ export function onIngestBatchResult(
   }
   return { cooldownUntil: null, continueLoop: true };
 }
+
+const INGEST_RATE_LIMIT_ERRORS = new Set(['rate_limited', 'global_rate_limited']);
+
+/** Per-bounds-key ingest cooldowns, plus one hook-wide block for server rate limits. */
+export type IngestCooldownBook = {
+  untilByKey: Map<string, number>;
+  rateLimitUntil: number;
+};
+
+export function createIngestCooldownBook(): IngestCooldownBook {
+  return { untilByKey: new Map(), rateLimitUntil: 0 };
+}
+
+/**
+ * 'rate' blocks every area, including Retry. 'key' blocks one bounds key.
+ * Retry (`force`) bypasses a key cooldown and does not bypass a server 429.
+ */
+export function ingestCooldownBlock(
+  book: IngestCooldownBook,
+  key: string,
+  now: number,
+  force: boolean
+): 'rate' | 'key' | null {
+  if (now < book.rateLimitUntil) return 'rate';
+  if (force) return null;
+  const until = book.untilByKey.get(key) ?? 0;
+  if (now < until) return 'key';
+  return null;
+}
+
+/** Record a failed batch. Rate-limit errors block the whole hook; others block this key. */
+export function recordIngestCooldown(
+  book: IngestCooldownBook,
+  key: string,
+  now: number,
+  error: string
+): number {
+  const until = now + INGEST_COOLDOWN_MS;
+  if (INGEST_RATE_LIMIT_ERRORS.has(error)) {
+    book.rateLimitUntil = until;
+  } else {
+    book.untilByKey.set(key, until);
+  }
+  return until;
+}
+
+/** Latest in-flight search only. A newer searchId or an abort must not paint. */
+export function shouldApplyVerifiedRefresh(options: {
+  searchId: number;
+  currentSearchId: number;
+  aborted: boolean;
+}): boolean {
+  return !options.aborted && options.searchId === options.currentSearchId;
+}

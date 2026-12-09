@@ -7,9 +7,13 @@ import test from 'node:test';
 
 import {
   INGEST_COOLDOWN_MS,
+  createIngestCooldownBook,
+  ingestCooldownBlock,
   interpretSupabaseFunctionInvoke,
   onIngestBatchResult,
   readFunctionInvokePayload,
+  recordIngestCooldown,
+  shouldApplyVerifiedRefresh,
 } from '../src/services/courtIngestContract.ts';
 import { chunkIdentities, listOsmIdentitiesForIngest } from '../src/services/osmCourtIds.ts';
 
@@ -109,4 +113,116 @@ test('a failed batch starts the 30s cooldown and the next search retries only mi
     { type: 'way', id: 5 },
     { type: 'way', id: 6 },
   ]);
+});
+
+test('a failed Camden ingest blocks only Camden, and a 429 blocks Marlton too', () => {
+  const now = 1_700_000_000_000;
+  const book = createIngestCooldownBook();
+  const calls = [];
+
+  function attempt(target, at, force, outcome) {
+    const block = ingestCooldownBlock(book, target, at, force);
+    if (block) return { upsert: false, block };
+    calls.push(target);
+    if (!outcome.ok) {
+      const step = onIngestBatchResult(at, false);
+      assert.equal(step.continueLoop, false);
+      recordIngestCooldown(book, target, at, outcome.error);
+    }
+    return { upsert: true, block: null };
+  }
+
+  assert.equal(
+    attempt('camden', now, false, { ok: false, error: 'overpass_unavailable' }).upsert,
+    true
+  );
+  assert.equal(attempt('camden', now + 1_000, false, { ok: true }).upsert, false);
+  assert.equal(attempt('camden', now + 1_000, false, { ok: true }).block, 'key');
+  assert.equal(attempt('marlton', now + 1_000, false, { ok: true }).upsert, true);
+  assert.deepEqual(calls, ['camden', 'marlton']);
+  assert.equal(attempt('camden', now + 1_000, true, { ok: true }).block, null);
+  assert.equal(ingestCooldownBlock(book, 'camden', now + INGEST_COOLDOWN_MS, false), null);
+
+  const limited = createIngestCooldownBook();
+  recordIngestCooldown(limited, 'camden', now, 'rate_limited');
+  assert.equal(ingestCooldownBlock(limited, 'marlton', now + 1_000, false), 'rate');
+  assert.equal(ingestCooldownBlock(limited, 'marlton', now + 1_000, true), 'rate');
+  recordIngestCooldown(limited, 'camden', now, 'global_rate_limited');
+  assert.equal(ingestCooldownBlock(limited, 'marlton', now + 1_000, true), 'rate');
+});
+
+test('a newer search id does not apply a stale refresh', () => {
+  assert.equal(
+    shouldApplyVerifiedRefresh({ searchId: 4, currentSearchId: 4, aborted: false }),
+    true
+  );
+  assert.equal(
+    shouldApplyVerifiedRefresh({ searchId: 4, currentSearchId: 5, aborted: false }),
+    false
+  );
+  assert.equal(
+    shouldApplyVerifiedRefresh({ searchId: 4, currentSearchId: 4, aborted: true }),
+    false
+  );
+
+  const batches = [[{ type: 'way', id: 1 }]];
+  const calls = [];
+  let currentSearchId = 4;
+  for (const batch of batches) {
+    if (
+      !shouldApplyVerifiedRefresh({
+        searchId: 4,
+        currentSearchId,
+        aborted: false,
+      })
+    ) {
+      break;
+    }
+    calls.push(`upsert:${batch[0].id}`);
+    currentSearchId = 5;
+    calls.push('refresh');
+    if (
+      shouldApplyVerifiedRefresh({
+        searchId: 4,
+        currentSearchId,
+        aborted: true,
+      })
+    ) {
+      calls.push('apply');
+    }
+  }
+  assert.deepEqual(calls, ['upsert:1', 'refresh']);
+});
+
+test('a successful batch refreshes and applies only while its search is current', () => {
+  function runBatch(currentAtApply) {
+    const calls = [];
+    const searchId = 1;
+    if (
+      !shouldApplyVerifiedRefresh({
+        searchId,
+        currentSearchId: searchId,
+        aborted: false,
+      })
+    ) {
+      return calls;
+    }
+    calls.push('upsert');
+    const step = onIngestBatchResult(0, true);
+    assert.equal(step.continueLoop, true);
+    calls.push('refresh');
+    if (
+      shouldApplyVerifiedRefresh({
+        searchId,
+        currentSearchId: currentAtApply,
+        aborted: currentAtApply !== searchId,
+      })
+    ) {
+      calls.push('apply');
+    }
+    return calls;
+  }
+
+  assert.deepEqual(runBatch(1), ['upsert', 'refresh', 'apply']);
+  assert.deepEqual(runBatch(2), ['upsert', 'refresh']);
 });

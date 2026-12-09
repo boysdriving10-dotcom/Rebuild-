@@ -49,7 +49,7 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "test:courts": "node --test scripts/test-courts-api.mjs",
-    "test:court-loading": "node --test scripts/test-court-loading.mjs",
+    "test:court-loading": "node --experimental-strip-types --test scripts/test-court-loading.mjs scripts/test-discovery-cooldown.mjs",
     "test:upsert-courts": "node --experimental-strip-types --test scripts/test-upsert-discovered-courts.mjs",
     "test:ingest-contract": "node --experimental-strip-types --test scripts/test-ingest-contract.mjs"
   },

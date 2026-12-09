@@ -95,6 +95,226 @@ test('basketball evidence requires credible court/pitch tagging', () => {
   assert.equal(hasBasketballEvidence({ sport: 'basketball', amenity: 'cafe' }), false);
   assert.equal(hasBasketballEvidence({}), false);
   assert.equal(hasBasketballEvidence(null), false);
+  assert.equal(hasBasketballEvidence({ leisure: 'pitch', basketball: 'yes' }), true);
+  assert.equal(hasBasketballEvidence({ amenity: 'basketball_court' }), true);
+  assert.equal(
+    hasBasketballEvidence({ sport: 'basketball', amenity: 'basketball_court' }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({ amenity: 'basketball_court', shop: 'sports' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ amenity: 'basketball_court', sport: 'tennis' }),
+    false
+  );
+  assert.equal(hasBasketballEvidence({ leisure: 'playground', basketball: 'yes' }), false);
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball',
+      name: 'Ron Murphy Gymnasium',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;pickleball',
+      name: 'Bala Gym',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'swimming;basketball;fitness',
+      name: "Michael A. O'Pake, Esq. '61 Fitness and Recreation Center (Pool)",
+    }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;table_tennis;multi;climbing;gymnastics;volleyball;10pin;badminton',
+    }),
+    false
+  );
+});
+
+test('sports_hall rejects shop, tourism, office, craft, and cafe conflicts', () => {
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', shop: 'sports' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', tourism: 'museum' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', office: 'company' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', craft: 'tailor' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', amenity: 'cafe' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball',
+      name: 'Ron Murphy Gymnasium',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;pickleball',
+      name: 'Bala Gym',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'swimming;basketball;fitness',
+      name: "Michael A. O'Pake, Esq. '61 Fitness and Recreation Center (Pool)",
+    }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;table_tennis;multi;climbing;gymnastics;volleyball;10pin;badminton',
+    }),
+    false
+  );
+  assert.equal(hasBasketballEvidence({ leisure: 'pitch', sport: 'basketball' }), true);
+});
+
+test('Camden and Marlton tag classes match the verification rules', () => {
+  const now = '2026-12-09T00:00:00.000Z';
+  const pitches = Array.from({ length: 14 }, (_, index) => ({
+    type: 'way',
+    id: 360000000 + index,
+    center: { lat: 39.92, lon: -75.11 },
+    tags: { leisure: 'pitch', sport: 'basketball' },
+  }));
+  const sportsCentre = {
+    type: 'way',
+    id: 360000100,
+    center: { lat: 39.93, lon: -75.12 },
+    tags: { leisure: 'sports_centre', sport: 'basketball' },
+  };
+  const playgrounds = [362332784, 364761941, 364761942, 364761944, 364762145].map((id) => ({
+    type: 'way',
+    id,
+    center: { lat: 39.94, lon: -75.12 },
+    tags: { leisure: 'playground', sport: 'basketball' },
+  }));
+  const camden = [...pitches, sportsCentre, ...playgrounds];
+  const camdenRows = camden
+    .map((element) => courtRowFromOverpassElement(element, now))
+    .filter((row) => row != null);
+  assert.equal(camden.length, 20);
+  assert.equal(camdenRows.length, 15);
+  assert.equal(
+    camdenRows.every((row) => row.verification_status === 'verified'),
+    true
+  );
+  for (const playground of playgrounds) {
+    assert.equal(courtRowFromOverpassElement(playground, now), null);
+  }
+
+  const marlton = Array.from({ length: 6 }, (_, index) => ({
+    type: 'way',
+    id: 370000000 + index,
+    center: { lat: 39.89, lon: -74.92 },
+    tags: { leisure: 'pitch', sport: 'basketball' },
+  }));
+  const marltonRows = marlton.map((element) => courtRowFromOverpassElement(element, now));
+  assert.equal(marltonRows.length, 6);
+  assert.equal(
+    marltonRows.every((row) => row?.verification_status === 'verified'),
+    true
+  );
+
+  assert.equal(
+    courtRowFromOverpassElement(
+      {
+        type: 'way',
+        id: 911305971,
+        center: { lat: 39.93, lon: -75.12 },
+        tags: { leisure: 'sports_hall', sport: 'basketball', name: 'Ron Murphy Gymnasium' },
+      },
+      now
+    )?.verification_status,
+    'verified'
+  );
+  assert.equal(
+    courtRowFromOverpassElement(
+      {
+        type: 'way',
+        id: 599894742,
+        center: { lat: 39.93, lon: -75.12 },
+        tags: {
+          leisure: 'sports_hall',
+          sport: 'swimming;basketball;fitness',
+          name: "Michael A. O'Pake, Esq. '61 Fitness and Recreation Center (Pool)",
+        },
+      },
+      now
+    ),
+    null
+  );
+});
+
+test('a repeated source id stays one verified row', () => {
+  const now = '2026-12-09T00:00:00.000Z';
+  const element = {
+    type: 'way',
+    id: 2,
+    center: { lat: 39.7, lon: -75 },
+    tags: { leisure: 'pitch', sport: 'basketball', name: 'Park Court' },
+  };
+  const row = courtRowFromOverpassElement(element, now);
+  assert.equal(row?.verification_status, 'verified');
+  assert.equal(row?.source_id, 'way/2');
+
+  const classified = classifyIngestElements(
+    [
+      { type: 'way', id: 2 },
+      { type: 'way', id: 2 },
+    ],
+    [element, element],
+    now
+  );
+  assert.equal(classified.rows.length, 1);
+  assert.equal(classified.rows[0].source_id, 'way/2');
+  assert.equal(classified.rows[0].verification_status, 'verified');
+  assert.equal(classified.rejected, 1);
+
+  const existing = parseExistingCourtsLookup(
+    [
+      {
+        source_id: 'way/2',
+        updated_at: new Date().toISOString(),
+        verification_status: 'verified',
+      },
+    ],
+    null
+  );
+  assert.equal(existing.ok, true);
+  if (!existing.ok) return;
+  const part = partitionIdentitiesForFetch([{ type: 'way', id: 2 }], existing.bySourceId, Date.now());
+  assert.equal(part.toFetch.length, 0);
+  assert.equal(part.skippedFresh, 1);
 });
 
 test('invalid coordinates are rejected; way centers accepted', () => {
