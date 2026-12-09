@@ -159,6 +159,8 @@ export function hasBasketballEvidence(tags: Record<string, string> | undefined |
   if (leisure === 'playground' || leisure === 'swimming_pool') return false;
 
   if (leisure === 'sports_hall') {
+    // A court-only hall is still rejected when it is also a shop or cafe.
+    if (hasDisqualifyingPoi(tags) || amenity === 'cafe') return false;
     if (!hasBasketball) return false;
     return sportTokens.every((token) => SPORTS_HALL_COURT_SPORTS.has(token));
   }

@@ -143,6 +143,61 @@ test('basketball evidence requires credible court/pitch tagging', () => {
   );
 });
 
+test('sports_hall rejects shop, tourism, office, craft, and cafe conflicts', () => {
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', shop: 'sports' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', tourism: 'museum' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', office: 'company' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', craft: 'tailor' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({ leisure: 'sports_hall', sport: 'basketball', amenity: 'cafe' }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball',
+      name: 'Ron Murphy Gymnasium',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;pickleball',
+      name: 'Bala Gym',
+    }),
+    true
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'swimming;basketball;fitness',
+      name: "Michael A. O'Pake, Esq. '61 Fitness and Recreation Center (Pool)",
+    }),
+    false
+  );
+  assert.equal(
+    hasBasketballEvidence({
+      leisure: 'sports_hall',
+      sport: 'basketball;table_tennis;multi;climbing;gymnastics;volleyball;10pin;badminton',
+    }),
+    false
+  );
+  assert.equal(hasBasketballEvidence({ leisure: 'pitch', sport: 'basketball' }), true);
+});
+
 test('Camden and Marlton tag classes match the verification rules', () => {
   const now = '2026-12-09T00:00:00.000Z';
   const pitches = Array.from({ length: 14 }, (_, index) => ({
