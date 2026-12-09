@@ -3,6 +3,7 @@ import type { Region } from 'react-native-maps';
 
 import { getFallbackCourtsInBBox } from '@/data/fallbackCourts';
 import {
+  appendCourtDiagCoolToken,
   dedupeCourts,
   fetchCourtsInRegion,
   getBoundsCacheKey,
@@ -12,7 +13,13 @@ import {
   withCourtLoadDiag,
   type BBox,
 } from '@/data/overpassCourts';
-import { onIngestBatchResult } from '@/services/courtIngestContract';
+import {
+  createIngestCooldownBook,
+  ingestCooldownBlock,
+  onIngestBatchResult,
+  recordIngestCooldown,
+  shouldApplyVerifiedRefresh,
+} from '@/services/courtIngestContract';
 import {
   DISCOVERED_COURT_ID_CAP,
   canIngestDiscoveredCourts,
@@ -194,6 +201,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const [zoomedOut, setZoomedOut] = useState(false);
   const [diag, setDiag] = useState('');
   const diagFetchRef = useRef('');
+  const diagLineRef = useRef('');
 
   const regionRef = useRef(_initialRegion);
   const courtsRef = useRef<Court[]>([]);
@@ -203,8 +211,21 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const abortRef = useRef<AbortController | null>(null);
   /** Monotonic id so only the latest in-flight search may update success/error UI. */
   const searchIdRef = useRef(0);
-  /** After an ingest failure (rate limit, Overpass re-fetch), don't hammer the next pans. */
-  const ingestCooldownUntilRef = useRef(0);
+  /** Per-bounds-key ingest failures, plus a hook-wide block after HTTP 429. */
+  const ingestCooldownsRef = useRef(createIngestCooldownBook());
+
+  const publishDiag = useCallback((line: string) => {
+    diagLineRef.current = line;
+    console.log(`[courts-diag] ${line}`);
+    setDiag(line);
+  }, []);
+
+  const publishCoolDiag = useCallback(
+    (kind: 'overpass' | 'ingest') => {
+      publishDiag(appendCourtDiagCoolToken(diagLineRef.current, kind));
+    },
+    [publishDiag]
+  );
 
   const applyVerifiedToMap = useCallback(
     (region: Region, verified: Court[], showDiag: boolean, emptyDiag?: string | null) => {
@@ -223,10 +244,9 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         diagFetchRef.current,
         `next=${diagIds(next)} ref=${courtsRef.current.length}`
       )} in=${diagPins(verified)} next=${diagPins(next)}`;
-      console.log(`[courts-diag] ${line}`);
-      setDiag(line);
+      publishDiag(line);
     },
-    []
+    [publishDiag]
   );
 
   const runSearch = useCallback(async (region: Region, opts?: { force?: boolean }) => {
@@ -236,8 +256,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       setZoomedOut(true);
       setError(null);
       const line = `src=zoom box=${diagBox(regionToBBox(region))}`;
-      console.log(`[courts-diag] ${line}`);
-      setDiag(line);
+      publishDiag(line);
       return;
     }
 
@@ -276,8 +295,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       setCourts(next);
       setError(null);
       const line = `s${searchIdRef.current} src=cache box=${diagBox(bboxNow)} next=${diagPins(next)} ref=${courtsRef.current.length}`;
-      console.log(`[courts-diag] ${line}`);
-      setDiag(line);
+      publishDiag(line);
     }
 
     if (
@@ -309,7 +327,13 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
     // 1) Load verified courts from public.courts (primary map source).
     const dbResult = await fetchCourtsInBounds(bbox);
-    const fetchAborted = searchId !== searchIdRef.current || controller.signal.aborted;
+    const searchStillCurrent = () =>
+      shouldApplyVerifiedRefresh({
+        searchId,
+        currentSearchId: searchIdRef.current,
+        aborted: controller.signal.aborted,
+      });
+    const fetchAborted = !searchStillCurrent();
     diagFetchRef.current = diagFetchLine({
       searchId,
       source: 'db',
@@ -321,8 +345,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
     if (fetchAborted) {
       const line = diagOnScreen(diagFetchRef.current, 'apply=-');
-      console.log(`[courts-diag] ${line}`);
-      setDiag(line);
+      publishDiag(line);
       loadingRef.current = false;
       setLoading(false);
       return;
@@ -357,8 +380,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         diagFetchRef.current,
         `apply=db-fail next=${diagIds(courtsRef.current)} ref=${courtsRef.current.length}`
       );
-      console.log(`[courts-diag] ${line}`);
-      setDiag(line);
+      publishDiag(line);
     }
 
     // End primary loading so the map is usable before optional discovery.
@@ -383,38 +405,44 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     // 2–5) Signed-in non-anonymous: Overpass for OSM IDs only → Edge Function → refetch DB.
     // Guests / signed-out / anonymous browse verified courts without ingestion.
     // Never display raw Overpass results as verified pins.
-    if (!controller.signal.aborted && searchId === searchIdRef.current) {
+    if (searchStillCurrent()) {
       const mayIngest = await canIngestDiscoveredCourts();
 
-      if (
-        shouldAttemptCourtDiscovery(mayIngest) &&
-        !controller.signal.aborted &&
-        searchId === searchIdRef.current
-      ) {
+      if (shouldAttemptCourtDiscovery(mayIngest) && searchStillCurrent()) {
         const discovery = await fetchCourtsInRegion(region, {
           signal: controller.signal,
           force: opts?.force,
         });
 
-        if (
-          discovery.ok &&
-          !controller.signal.aborted &&
-          searchId === searchIdRef.current
-        ) {
+        if (discovery.ok && searchStillCurrent()) {
           const knownIds = verified.map((c) => c.id);
           const elements = listOsmIdentitiesForIngest(
             courtsInBBox(discovery.courts, bbox).map((c) => c.id),
             knownIds
           );
-          const ingestCoolingDown = Date.now() < ingestCooldownUntilRef.current;
+          const ingestBlock = ingestCooldownBlock(
+            ingestCooldownsRef.current,
+            justKey,
+            Date.now(),
+            !!opts?.force
+          );
 
-          if (elements.length > 0 && !ingestCoolingDown) {
+          if (elements.length > 0 && ingestBlock) {
+            publishCoolDiag('ingest');
+          } else if (elements.length > 0) {
             for (const batch of chunkIdentities(elements, DISCOVERED_COURT_ID_CAP)) {
-              if (controller.signal.aborted || searchId !== searchIdRef.current) break;
+              if (!searchStillCurrent()) break;
               const ingest = await upsertDiscoveredCourtIds(batch);
               const step = onIngestBatchResult(Date.now(), ingest.ok);
               if (!step.continueLoop) {
-                ingestCooldownUntilRef.current = step.cooldownUntil ?? Date.now();
+                if (!ingest.ok) {
+                  recordIngestCooldown(
+                    ingestCooldownsRef.current,
+                    justKey,
+                    Date.now(),
+                    ingest.error
+                  );
+                }
                 if (__DEV__) {
                   console.log('[courts] ingest skipped or failed', {
                     error: ingest.ok ? null : ingest.error,
@@ -425,7 +453,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
               // Show each batch as it lands so a dense city is not stuck at the first 40.
               const refreshed = await fetchCourtsInBounds(bbox);
-              const refreshAborted = controller.signal.aborted || searchId !== searchIdRef.current;
+              const refreshAborted = !searchStillCurrent();
               diagFetchRef.current = diagFetchLine({
                 searchId,
                 source: 'refresh',
@@ -436,19 +464,16 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
               });
               if (refreshAborted || !refreshed.ok) {
                 const line = diagOnScreen(diagFetchRef.current, 'apply=-');
-                console.log(`[courts-diag] ${line}`);
-                setDiag(line);
+                publishDiag(line);
               }
-              if (
-                refreshed.ok &&
-                !controller.signal.aborted &&
-                searchId === searchIdRef.current
-              ) {
+              if (refreshed.ok && searchStillCurrent()) {
                 setCachedVerifiedCourts(region, refreshed.data);
                 applyVerifiedToMap(region, refreshed.data, false, null);
               }
             }
           }
+        } else if (!discovery.ok && discovery.skippedCooldown && searchStillCurrent()) {
+          publishCoolDiag('overpass');
         } else if (__DEV__ && !discovery.ok && discovery.error !== 'Request cancelled.') {
           console.log('[courts] Overpass discovery failed — keeping verified courts', {
             error: discovery.error,
@@ -467,7 +492,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         void runSearch(pending);
       }
     }
-  }, [applyVerifiedToMap]);
+  }, [applyVerifiedToMap, publishCoolDiag, publishDiag]);
 
   const onRegionChangeComplete = useCallback(
     (region: Region) => {
@@ -489,7 +514,8 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
   );
 
   const retry = useCallback(() => {
-    // Deliberate Retry: bypass Overpass cooldown for one network attempt.
+    // Deliberate Retry: bypass this key's Overpass and ingest cooldowns once.
+    // A server rate-limit block still applies.
     void runSearch(regionRef.current, { force: true });
   }, [runSearch]);
 

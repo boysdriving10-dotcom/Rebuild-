@@ -2,6 +2,10 @@ import type { Region } from 'react-native-maps';
 
 import type { Court } from '@/types';
 
+function isDevLog(): boolean {
+  return typeof __DEV__ !== 'undefined' && __DEV__;
+}
+
 /**
  * Independent Overpass mirrors, fastest measured first.
  * overpass-api.de and lz4.overpass-api.de are the same cluster; bbox queries
@@ -23,13 +27,16 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RETRIES = OVERPASS_ENDPOINTS.length - 1;
 /** Pause before switching mirrors. Flat — these are different servers, not a busy retry. */
 const RETRY_BASE_DELAY_MS = 300;
-/** After a failed Overpass sequence, skip network calls for this long (pans still get fallback). */
-const OVERPASS_COOLDOWN_MS = 45_000;
+/** After a failed Overpass sequence, skip network calls for this bounds key. */
+export const OVERPASS_COOLDOWN_MS = 45_000;
 const OVERPASS_BUSY_ERROR =
   'Court service is busy. Tap retry or pan the map to try again.';
 
-/** Epoch ms until which automatic Overpass fetches are skipped. */
-let overpassCooldownUntil = 0;
+/**
+ * Epoch ms until which automatic Overpass fetches are skipped, keyed by the
+ * rounded bounds cache key. A failure in one area does not block another.
+ */
+const overpassCooldownUntilByKey = new Map<string, number>();
 
 /** Skip Overpass when the viewport is wider than this (degrees of latitude). */
 export const MAX_SEARCH_LATITUDE_DELTA = 0.8;
@@ -341,7 +348,22 @@ out center;
 
 export type FetchCourtsResult =
   | { ok: true; courts: Court[]; fromCache: boolean; /** Present when HTTP 200 yielded no usable courts. */ emptyDiag?: string }
-  | { ok: false; error: string; /** Safe tag e.g. `HTTP 406@lz4` — no coords/URLs/bodies. */ diag?: string };
+  | {
+      ok: false;
+      error: string;
+      /** Safe tag e.g. `HTTP 406@lz4` — no coords/URLs/bodies. */
+      diag?: string;
+      /** True when this bounds key is still inside its failure cooldown. */
+      skippedCooldown?: boolean;
+    };
+
+/** Append a cooldown reason without removing src, abort, rows, or next. */
+export function appendCourtDiagCoolToken(line: string, kind: 'overpass' | 'ingest'): string {
+  const token = `cool=${kind}`;
+  if (!line) return token;
+  if (line.includes(token)) return line;
+  return `${line} ${token}`;
+}
 
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -434,7 +456,7 @@ async function fetchOnce(
         category: 'http',
         status: response.status,
       });
-      if (__DEV__) {
+      if (isDevLog()) {
         console.log('[courts] Overpass HTTP error', {
           host,
           status: response.status,
@@ -519,8 +541,9 @@ export function shouldContinueAfterFailure(options: {
  * the requested bounds. Each configured mirror is tried once (independent
  * hosts, not only the overpass-api.de cluster). Non-retryable HTTP errors
  * (e.g. 406) still advance to the next mirror. Cancel stops immediately.
- * After a failed sequence, a short cooldown skips network calls so map pans
- * do not hammer an overloaded Overpass; pass `force: true` to bypass once (Retry).
+ * After a failed sequence, that bounds key cools down so repeats do not hammer
+ * Overpass. A different area still gets its own attempt. Cancel does not cool
+ * down. Pass `force: true` to bypass this key once (Retry).
  * Empty Overpass successes are returned but not cached, so fallback can still apply.
  */
 export async function fetchCourtsInRegion(
@@ -535,7 +558,7 @@ export async function fetchCourtsInRegion(
   if (!options?.force) {
     const cached = getCachedCourts(region);
     if (cached) {
-      if (__DEV__) {
+      if (isDevLog()) {
         console.log('[courts] cache hit', {
           key: getBoundsCacheKey(regionToBBox(region)),
           count: cached.length,
@@ -545,24 +568,26 @@ export async function fetchCourtsInRegion(
     }
   }
 
+  const bbox = regionToBBox(region);
+  const boundsKey = getBoundsCacheKey(bbox);
   const now = Date.now();
-  if (!options?.force && now < overpassCooldownUntil) {
-    if (__DEV__) {
+  const keyCooldownUntil = overpassCooldownUntilByKey.get(boundsKey) ?? 0;
+  if (!options?.force && now < keyCooldownUntil) {
+    if (isDevLog()) {
       console.log('[courts] Overpass cooldown active — skipping network', {
-        remainingMs: overpassCooldownUntil - now,
+        remainingMs: keyCooldownUntil - now,
       });
     }
     // Failure (not cancel) so useMapCourts can still apply in-bounds fallback.
-    return { ok: false, error: OVERPASS_BUSY_ERROR };
+    return { ok: false, error: OVERPASS_BUSY_ERROR, skippedCooldown: true };
   }
 
-  const bbox = regionToBBox(region);
   const query = buildOverpassQuery(bbox);
   const startedAt = Date.now();
   let lastError = 'Could not load courts. Check your connection and try again.';
   let lastDiag: string | undefined;
 
-  if (__DEV__) {
+  if (isDevLog()) {
     console.log('[courts] search started', { force: !!options?.force });
   }
 
@@ -582,12 +607,12 @@ export async function fetchCourtsInRegion(
     const result = await fetchOnce(endpoint, query, options?.signal);
 
     if (result.ok) {
-      overpassCooldownUntil = 0;
+      overpassCooldownUntilByKey.delete(boundsKey);
       // Do not cache empty lists — keeps fallback available on the next pass.
       if (result.courts.length > 0) {
         setCachedCourts(region, result.courts);
       }
-      if (__DEV__) {
+      if (isDevLog()) {
         console.log('[courts] request success', {
           durationMs: Date.now() - startedAt,
           resultCount: result.courts.length,
@@ -606,7 +631,7 @@ export async function fetchCourtsInRegion(
 
     lastError = result.error;
     lastDiag = result.diag;
-    if (__DEV__) {
+    if (isDevLog()) {
       console.log('[courts] attempt failed', {
         attempt: attempt + 1,
         host: overpassHostLabel(endpoint),
@@ -635,10 +660,10 @@ export async function fetchCourtsInRegion(
     }
   }
 
-  // Do not cool down on cancel — only after a real exhausted failure sequence.
+  // Do not cool down on cancel — only this bounds key, after a real failure.
   if (lastError !== 'Request cancelled.') {
-    overpassCooldownUntil = Date.now() + OVERPASS_COOLDOWN_MS;
-    if (__DEV__) {
+    overpassCooldownUntilByKey.set(boundsKey, Date.now() + OVERPASS_COOLDOWN_MS);
+    if (isDevLog()) {
       console.log('[courts] Overpass cooldown started', {
         cooldownMs: OVERPASS_COOLDOWN_MS,
         error: lastError,
@@ -653,7 +678,7 @@ export async function fetchCourtsInRegion(
 /** Test-only: clear in-memory cache + cooldown between cases. */
 export function __resetOverpassCourtsTestState(): void {
   courtsCache.clear();
-  overpassCooldownUntil = 0;
+  overpassCooldownUntilByKey.clear();
 }
 
 /** Street-suffix tokens ignored so "66 Aberdeen Dr" can match "Aberdeen". */
