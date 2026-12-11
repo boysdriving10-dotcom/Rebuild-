@@ -29,6 +29,13 @@ const MAX_RETRIES = OVERPASS_ENDPOINTS.length - 1;
 const RETRY_BASE_DELAY_MS = 300;
 /** After a failed Overpass sequence, skip network calls for this bounds key. */
 export const OVERPASS_COOLDOWN_MS = 45_000;
+/**
+ * How long a successful Overpass list may suppress another search of the same
+ * bounds. This is a throttle, not proof that the area has every court.
+ * After it elapses, the next search hits the network even if every id from
+ * the previous response was already ingested.
+ */
+export const OVERPASS_DISCOVERY_REFRESH_MS = 2 * 60 * 1000;
 const OVERPASS_BUSY_ERROR =
   'Court service is busy. Tap retry or pan the map to try again.';
 
@@ -62,7 +69,11 @@ type CacheEntry = {
 };
 
 const courtsCache = new Map<string, CacheEntry>();
-const CACHE_TTL_MS = 5 * 60 * 1000;
+
+/** True while a cached Overpass list may stand in for a new network search. */
+export function isOverpassDiscoveryFresh(savedAtMs: number, nowMs: number): boolean {
+  return nowMs - savedAtMs < OVERPASS_DISCOVERY_REFRESH_MS;
+}
 
 export type BBox = {
   south: number;
@@ -101,12 +112,12 @@ export function bboxCovers(outer: BBox, inner: BBox): boolean {
   );
 }
 
-export function getCachedCourts(region: Region): Court[] | null {
+export function getCachedCourts(region: Region, nowMs: number = Date.now()): Court[] | null {
   const bbox = regionToBBox(region);
   const key = getBoundsCacheKey(bbox);
   const entry = courtsCache.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.savedAt > CACHE_TTL_MS) {
+  if (!isOverpassDiscoveryFresh(entry.savedAt, nowMs)) {
     courtsCache.delete(key);
     return null;
   }
@@ -544,19 +555,25 @@ export function shouldContinueAfterFailure(options: {
  * After a failed sequence, that bounds key cools down so repeats do not hammer
  * Overpass. A different area still gets its own attempt. Cancel does not cool
  * down. Pass `force: true` to bypass this key once (Retry).
+ * A non-empty success is cached only for OVERPASS_DISCOVERY_REFRESH_MS. That
+ * does not mean the area is fully mapped; the next search after the window
+ * hits the network again even if those ids were already ingested.
  * Empty Overpass successes are returned but not cached, so fallback can still apply.
  */
 export async function fetchCourtsInRegion(
   region: Region,
-  options?: { signal?: AbortSignal; force?: boolean }
+  options?: { signal?: AbortSignal; force?: boolean; nowMs?: number }
 ): Promise<FetchCourtsResult> {
   if (isRegionTooZoomedOut(region)) {
     return { ok: true, courts: [], fromCache: false };
   }
 
+  const now = options?.nowMs ?? Date.now();
+
   // Retry (`force`) bypasses memory cache so a fresh Overpass request is made.
+  // A hit is only valid inside the discovery refresh window.
   if (!options?.force) {
-    const cached = getCachedCourts(region);
+    const cached = getCachedCourts(region, now);
     if (cached) {
       if (isDevLog()) {
         console.log('[courts] cache hit', {
@@ -570,7 +587,6 @@ export async function fetchCourtsInRegion(
 
   const bbox = regionToBBox(region);
   const boundsKey = getBoundsCacheKey(bbox);
-  const now = Date.now();
   const keyCooldownUntil = overpassCooldownUntilByKey.get(boundsKey) ?? 0;
   if (!options?.force && now < keyCooldownUntil) {
     if (isDevLog()) {
@@ -662,7 +678,7 @@ export async function fetchCourtsInRegion(
 
   // Do not cool down on cancel — only this bounds key, after a real failure.
   if (lastError !== 'Request cancelled.') {
-    overpassCooldownUntilByKey.set(boundsKey, Date.now() + OVERPASS_COOLDOWN_MS);
+    overpassCooldownUntilByKey.set(boundsKey, now + OVERPASS_COOLDOWN_MS);
     if (isDevLog()) {
       console.log('[courts] Overpass cooldown started', {
         cooldownMs: OVERPASS_COOLDOWN_MS,

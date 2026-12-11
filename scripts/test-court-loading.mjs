@@ -10,6 +10,7 @@ import {
   getFallbackCourtsInBBox,
   mergeCourtsWithFallback,
 } from '../src/data/fallbackCourts.ts';
+import { ingestCooldownBlock, createIngestCooldownBook, recordIngestCooldown, INGEST_COOLDOWN_MS } from '../src/services/courtIngestContract.ts';
 
 function shouldContinueAfterFailure({
   retryable,
@@ -547,6 +548,7 @@ function shouldSkipDiscoveryOnVerifiedCache(options) {
   if (options.force) return false;
   if (!options.verifiedCacheHit) return false;
   if (!options.overpassCached) return false;
+  if (!options.overpassDiscoveryFresh) return false;
   return options.pendingIngestCount === 0;
 }
 
@@ -653,12 +655,23 @@ test('rounded cache key does not reuse a smaller bbox', () => {
   assert.equal(bboxCovers(smaller, smaller), true);
 });
 
-test('verified cache skips discovery only when Overpass ids are already ingested', () => {
+test('HTTP 429 still blocks every area, including Retry', () => {
+  const book = createIngestCooldownBook();
+  const now = 1_700_000_000_000;
+  recordIngestCooldown(book, 'camden', now, 'rate_limited');
+  assert.equal(ingestCooldownBlock(book, 'camden', now + 1_000, false), 'rate');
+  assert.equal(ingestCooldownBlock(book, 'marlton', now + 1_000, false), 'rate');
+  assert.equal(ingestCooldownBlock(book, 'marlton', now + 1_000, true), 'rate');
+  assert.equal(ingestCooldownBlock(book, 'marlton', now + INGEST_COOLDOWN_MS, false), null);
+});
+
+test('verified cache skips discovery only inside the refresh window when Overpass ids are already ingested', () => {
   assert.equal(
     shouldSkipDiscoveryOnVerifiedCache({
       force: false,
       verifiedCacheHit: true,
       overpassCached: true,
+      overpassDiscoveryFresh: true,
       pendingIngestCount: 0,
     }),
     true
@@ -668,6 +681,7 @@ test('verified cache skips discovery only when Overpass ids are already ingested
       force: false,
       verifiedCacheHit: true,
       overpassCached: false,
+      overpassDiscoveryFresh: true,
       pendingIngestCount: 0,
     }),
     false
@@ -677,6 +691,7 @@ test('verified cache skips discovery only when Overpass ids are already ingested
       force: false,
       verifiedCacheHit: true,
       overpassCached: true,
+      overpassDiscoveryFresh: true,
       pendingIngestCount: 120,
     }),
     false
@@ -686,6 +701,17 @@ test('verified cache skips discovery only when Overpass ids are already ingested
       force: true,
       verifiedCacheHit: true,
       overpassCached: true,
+      overpassDiscoveryFresh: true,
+      pendingIngestCount: 0,
+    }),
+    false
+  );
+  assert.equal(
+    shouldSkipDiscoveryOnVerifiedCache({
+      force: false,
+      verifiedCacheHit: true,
+      overpassCached: true,
+      overpassDiscoveryFresh: false,
       pendingIngestCount: 0,
     }),
     false

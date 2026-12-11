@@ -125,7 +125,10 @@ export function shouldAttemptCourtDiscovery(mayIngest: boolean): boolean {
 }
 
 /**
- * Skip another Overpass round only when this viewport is already fully ingested.
+ * Skip another Overpass round only inside the discovery refresh window, and
+ * only when every id from that recent list is already ingested.
+ * A non-empty Overpass response is not proof the area is fully covered.
+ * After the refresh interval, search again even if those ids were ingested.
  * A non-empty verified cache by itself is not enough — that was the handful of
  * rows already in the DB, while the rest of the city was still undiscovered.
  */
@@ -134,10 +137,13 @@ export function shouldSkipDiscoveryOnVerifiedCache(options: {
   verifiedCacheHit: boolean;
   overpassCached: boolean;
   pendingIngestCount: number;
+  /** False once the cached Overpass list is older than the refresh interval. */
+  overpassDiscoveryFresh: boolean;
 }): boolean {
   if (options.force) return false;
   if (!options.verifiedCacheHit) return false;
   if (!options.overpassCached) return false;
+  if (!options.overpassDiscoveryFresh) return false;
   return options.pendingIngestCount === 0;
 }
 
@@ -260,13 +266,15 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     }
 
     // Retry (`force`) must hit the network — do not short-circuit on memory cache.
-    // Paint a verified-cache hit immediately, but keep discovering unless that
-    // cache already covers every Overpass court in this viewport.
+    // Paint a verified-cache hit immediately. A recent Overpass list can pause
+    // another search only while its ids are still being ingested, or until the
+    // discovery refresh interval elapses. It is not proof the area is complete.
     const force = !!opts?.force;
     const cached = !force ? getCachedVerifiedCourts(region) : null;
     const verifiedHit = shouldUseVerifiedCourtsCacheHit(cached);
     const bboxNow = regionToBBox(region);
     const overpassCached = !force ? getCachedCourts(region) : null;
+    const overpassDiscoveryFresh = overpassCached != null;
     const pendingIngestCount =
       verifiedHit && overpassCached
         ? listOsmIdentitiesForIngest(
@@ -290,6 +298,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         verifiedCacheHit: verifiedHit,
         overpassCached: overpassCached != null,
         pendingIngestCount,
+        overpassDiscoveryFresh,
       })
     ) {
       return;
