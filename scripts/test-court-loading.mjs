@@ -1,46 +1,15 @@
 /**
  * Focused court-loading tests (no extra deps).
- * Run: node --test scripts/test-court-loading.mjs
+ * Run: node --experimental-strip-types --test scripts/test-court-loading.mjs
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const FALLBACK_COURTS = [
-  {
-    id: 'fallback-owens-park',
-    name: 'Owens Park Basketball Court',
-    latitude: 39.678688,
-    longitude: -75.01237,
-  },
-  {
-    id: 'fallback-church-street-complex',
-    name: 'Church Street Complex Basketball Courts',
-    latitude: 39.68155,
-    longitude: -74.996494,
-  },
-  {
-    id: 'fallback-peter-volpa',
-    name: 'Peter Volpa Memorial Park Basketball Courts',
-    latitude: 39.725961,
-    longitude: -74.977744,
-  },
-  {
-    id: 'fallback-carmelo-felix',
-    name: 'Carmelo Felix Memorial Park Basketball Court',
-    latitude: 39.709194,
-    longitude: -74.961387,
-  },
-];
-
-function getFallbackCourtsInBBox(bbox) {
-  return FALLBACK_COURTS.filter(
-    (c) =>
-      c.latitude >= bbox.south &&
-      c.latitude <= bbox.north &&
-      c.longitude >= bbox.west &&
-      c.longitude <= bbox.east
-  );
-}
+import {
+  FALLBACK_COURTS,
+  getFallbackCourtsInBBox,
+  mergeCourtsWithFallback,
+} from '../src/data/fallbackCourts.ts';
 
 function shouldContinueAfterFailure({
   retryable,
@@ -51,36 +20,6 @@ function shouldContinueAfterFailure({
   if (cancelled) return false;
   if (retryable) return true;
   return attemptIndex + 1 < endpointCount;
-}
-
-function dedupeCourts(courts) {
-  const seen = new Set();
-  const out = [];
-  for (const court of courts) {
-    if (seen.has(court.id)) continue;
-    const coordKey = `${court.latitude.toFixed(5)},${court.longitude.toFixed(5)}`;
-    if (seen.has(coordKey)) continue;
-    seen.add(court.id);
-    seen.add(coordKey);
-    out.push(court);
-  }
-  return out;
-}
-
-function mergeCourtsWithFallback(existing, live, bbox) {
-  const inBounds = (list) =>
-    list.filter(
-      (c) =>
-        c.latitude >= bbox.south &&
-        c.latitude <= bbox.north &&
-        c.longitude >= bbox.west &&
-        c.longitude <= bbox.east
-    );
-  return dedupeCourts([
-    ...inBounds(live),
-    ...inBounds(existing),
-    ...getFallbackCourtsInBBox(bbox),
-  ]);
 }
 
 test('fallback includes Volpa + Carmelo for Sicklerville viewport', () => {
@@ -184,6 +123,211 @@ test('merge dedupes verified DB court that shares coords with fallback', () => {
   );
   assert.equal(owens.length, 1);
   assert.equal(owens[0].id, 'osm-way-667347315');
+});
+
+const LEANNA_ID = 'fallback-leanna-harris';
+
+const LEANNA_BOUNDS = {
+  south: 39.72,
+  west: -74.9,
+  north: 39.75,
+  east: -74.86,
+};
+
+function leannaHarris() {
+  const court = FALLBACK_COURTS.find((c) => c.id === LEANNA_ID);
+  assert.ok(court);
+  return court;
+}
+
+function northOf(latitude, meters) {
+  return latitude + meters / 111_195;
+}
+
+/** Same sphere used by distanceMeters, so 75 meters is the inclusive boundary. */
+function latitudeArcNorth(latitude, meters) {
+  return latitude + (meters / 6_371_000) * (180 / Math.PI);
+}
+
+function verifiedCourt(id, latitude, longitude) {
+  return {
+    id,
+    name: id,
+    latitude,
+    longitude,
+    address: '',
+    activeGameIds: [],
+  };
+}
+
+test('Leanna Harris appears inside Chesilhurst map bounds', () => {
+  const court = leannaHarris();
+  assert.equal(court.latitude, 39.73163);
+  assert.equal(court.longitude, -74.880896);
+  assert.equal(court.name, 'Leanna Harris Park Basketball Court');
+  assert.equal(court.id.startsWith('fallback-'), true);
+  const hits = getFallbackCourtsInBBox(LEANNA_BOUNDS).map((c) => c.id);
+  assert.deepEqual(hits, [LEANNA_ID]);
+});
+
+test('Leanna Harris does not appear outside those bounds', () => {
+  const outside = {
+    south: 39.72,
+    west: -74.95,
+    north: 39.75,
+    east: -74.91,
+  };
+  const hits = getFallbackCourtsInBBox(outside).map((c) => c.id);
+  assert.equal(hits.includes(LEANNA_ID), false);
+});
+
+test('fallback catalog does not include the other Chesilhurst parks', () => {
+  const blob = FALLBACK_COURTS.map((c) => `${c.id} ${c.name}`).join(' ').toLowerCase();
+  for (const blocked of ['villas east', 'waterford', 'alberta greene', 'walter johnson']) {
+    assert.equal(blob.includes(blocked), false);
+  }
+});
+
+test('verified court within 75 meters suppresses the Leanna Harris fallback', () => {
+  const leanna = leannaHarris();
+  const live = [
+    verifiedCourt('osm-node-leanna-db', northOf(leanna.latitude, 40), leanna.longitude),
+  ];
+  const merged = mergeCourtsWithFallback([leanna], live, LEANNA_BOUNDS);
+  assert.equal(merged.some((c) => c.id === LEANNA_ID), false);
+  assert.equal(merged.some((c) => c.id === 'osm-node-leanna-db'), true);
+});
+
+test('verified court farther than 75 meters does not suppress Leanna Harris', () => {
+  const leanna = leannaHarris();
+  const live = [
+    verifiedCourt('osm-node-far', northOf(leanna.latitude, 200), leanna.longitude),
+  ];
+  const merged = mergeCourtsWithFallback([], live, LEANNA_BOUNDS);
+  assert.equal(merged.some((c) => c.id === LEANNA_ID), true);
+  assert.equal(merged.some((c) => c.id === 'osm-node-far'), true);
+});
+
+test('retained existing court absent from live does not hide Leanna Harris', () => {
+  const leanna = leannaHarris();
+  const stale = verifiedCourt(
+    'osm-node-stale',
+    northOf(leanna.latitude, 40),
+    leanna.longitude
+  );
+  const live = [
+    verifiedCourt('osm-node-far', northOf(leanna.latitude, 200), leanna.longitude),
+  ];
+  const merged = mergeCourtsWithFallback([stale], live, LEANNA_BOUNDS);
+  assert.equal(merged.filter((c) => c.id === LEANNA_ID).length, 1);
+  assert.equal(merged.some((c) => c.id === 'osm-node-stale'), true);
+  assert.equal(merged.some((c) => c.id === 'osm-node-far'), true);
+});
+
+test('stale existing court at Leanna Harris coordinates does not remove the fallback', () => {
+  const leanna = leannaHarris();
+  const stale = verifiedCourt('osm-node-stale', leanna.latitude, leanna.longitude);
+  const live = [
+    verifiedCourt('osm-node-far', northOf(leanna.latitude, 200), leanna.longitude),
+  ];
+  const merged = mergeCourtsWithFallback([stale], live, LEANNA_BOUNDS);
+  assert.equal(merged.filter((c) => c.id === LEANNA_ID).length, 1);
+  assert.equal(merged.some((c) => c.id === 'osm-node-stale'), true);
+  assert.equal(merged.some((c) => c.id === 'osm-node-far'), true);
+});
+
+test('live verified court at the 75 meter boundary suppresses Leanna Harris', () => {
+  const leanna = leannaHarris();
+  const live = [
+    verifiedCourt(
+      'osm-node-boundary',
+      latitudeArcNorth(leanna.latitude, 75),
+      leanna.longitude
+    ),
+  ];
+  const merged = mergeCourtsWithFallback([], live, LEANNA_BOUNDS);
+  assert.equal(merged.some((c) => c.id === LEANNA_ID), false);
+  assert.equal(merged.some((c) => c.id === 'osm-node-boundary'), true);
+});
+
+test('live verified court just past 75 meters does not suppress Leanna Harris', () => {
+  const leanna = leannaHarris();
+  const live = [
+    verifiedCourt(
+      'osm-node-past-boundary',
+      latitudeArcNorth(leanna.latitude, 75.000000001),
+      leanna.longitude
+    ),
+  ];
+  const merged = mergeCourtsWithFallback([], live, LEANNA_BOUNDS);
+  assert.equal(merged.filter((c) => c.id === LEANNA_ID).length, 1);
+  assert.equal(merged.some((c) => c.id === 'osm-node-past-boundary'), true);
+});
+
+test('repeated merges do not duplicate the Leanna Harris marker', () => {
+  const leanna = leannaHarris();
+  const far = verifiedCourt(
+    'osm-node-far',
+    northOf(leanna.latitude, 200),
+    leanna.longitude
+  );
+  const first = mergeCourtsWithFallback([], [far], LEANNA_BOUNDS);
+  const second = mergeCourtsWithFallback(first, [far], LEANNA_BOUNDS);
+  assert.equal(second.filter((c) => c.id === LEANNA_ID).length, 1);
+  assert.equal(second.filter((c) => c.id === far.id).length, 1);
+  const catalogOnly = mergeCourtsWithFallback(
+    mergeCourtsWithFallback([], [], LEANNA_BOUNDS),
+    [],
+    LEANNA_BOUNDS
+  );
+  assert.equal(catalogOnly.filter((c) => c.id === LEANNA_ID).length, 1);
+});
+
+test('two verified courts close together both remain visible', () => {
+  const leanna = leannaHarris();
+  const live = [
+    verifiedCourt('osm-node-a', northOf(leanna.latitude, 20), leanna.longitude),
+    verifiedCourt('osm-node-b', northOf(leanna.latitude, 50), leanna.longitude),
+  ];
+  const merged = mergeCourtsWithFallback([], live, LEANNA_BOUNDS);
+  assert.deepEqual(
+    merged.map((c) => c.id),
+    ['osm-node-a', 'osm-node-b']
+  );
+});
+
+test('exact coordinate and id dedupe still prefer the first verified court', () => {
+  const bbox = {
+    south: 40.65,
+    west: -74.0,
+    north: 40.71,
+    east: -73.9,
+  };
+  const first = verifiedCourt('osm-node-a', 40.68, -73.95);
+  const sameCoord = verifiedCourt('osm-node-b', 40.68, -73.95);
+  const sameId = verifiedCourt('osm-node-a', 40.681, -73.95);
+  const merged = mergeCourtsWithFallback([sameId], [first, sameCoord], bbox);
+  assert.deepEqual(
+    merged.map((c) => c.id),
+    ['osm-node-a']
+  );
+});
+
+test('a nearby verified court suppresses only the close fallback', () => {
+  const bbox = {
+    south: 39.67,
+    west: -75.02,
+    north: 39.69,
+    east: -74.99,
+  };
+  const live = [
+    verifiedCourt('osm-way-667347315', northOf(39.678688, 40), -75.01237),
+  ];
+  const merged = mergeCourtsWithFallback([], live, bbox);
+  assert.equal(merged.some((c) => c.id === 'fallback-owens-park'), false);
+  assert.equal(merged.some((c) => c.id === 'fallback-church-street-complex'), true);
+  assert.equal(merged.some((c) => c.id === 'osm-way-667347315'), true);
+  assert.equal(merged.some((c) => c.id === LEANNA_ID), false);
 });
 
 /** Mirrors useMapCourts.shouldUseVerifiedCourtsCacheHit */

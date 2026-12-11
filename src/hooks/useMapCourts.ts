@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Region } from 'react-native-maps';
 
-import { getFallbackCourtsInBBox } from '@/data/fallbackCourts';
+import { mergeCourtsWithFallback } from '@/data/fallbackCourts';
 import {
   appendCourtDiagCoolToken,
-  dedupeCourts,
   fetchCourtsInRegion,
   getBoundsCacheKey,
   getCachedCourts,
@@ -179,20 +178,7 @@ export type MapCourtsState = {
   onRegionChangeComplete: (region: Region) => void;
 };
 
-/**
- * Merge verified/live courts with verified fallbacks for the visible bbox.
- * `live` must be verified DB courts (or empty) — never raw Overpass results.
- */
-export function mergeCourtsWithFallback(
-  existing: Court[],
-  live: Court[],
-  bbox: BBox
-): Court[] {
-  const inBoundsExisting = courtsInBBox(existing, bbox);
-  const inBoundsLive = courtsInBBox(live, bbox);
-  const fallback = getFallbackCourtsInBBox(bbox);
-  return dedupeCourts([...inBoundsLive, ...inBoundsExisting, ...fallback]);
-}
+export { mergeCourtsWithFallback };
 
 export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const [courts, setCourts] = useState<Court[]>([]);
