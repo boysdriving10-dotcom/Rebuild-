@@ -7,9 +7,11 @@ import test from 'node:test';
 
 import {
   OVERPASS_COOLDOWN_MS,
+  OVERPASS_DISCOVERY_REFRESH_MS,
   __resetOverpassCourtsTestState,
   appendCourtDiagCoolToken,
   fetchCourtsInRegion,
+  isOverpassDiscoveryFresh,
 } from '../src/data/overpassCourts.ts';
 
 const CAMDEN = {
@@ -35,6 +37,15 @@ function emptyResponse() {
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
+}
+
+function courtResponse(id) {
+  return new Response(
+    JSON.stringify({
+      elements: [{ type: 'node', id, lat: 39.93, lon: -75.12, tags: { sport: 'basketball' } }],
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
 }
 
 test('cooldown diagnostic keeps the existing source, abort, rows, and next fields', () => {
@@ -120,3 +131,44 @@ test(
     }
   }
 );
+
+test('ingested Overpass ids do not suppress discovery after the refresh interval', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return courtResponse(1000 + calls);
+  };
+
+  try {
+    __resetOverpassCourtsTestState();
+    assert.equal(OVERPASS_DISCOVERY_REFRESH_MS, 2 * 60 * 1000);
+    assert.equal(isOverpassDiscoveryFresh(1_000, 1_000 + OVERPASS_DISCOVERY_REFRESH_MS - 1), true);
+    assert.equal(isOverpassDiscoveryFresh(1_000, 1_000 + OVERPASS_DISCOVERY_REFRESH_MS), false);
+
+    const first = await fetchCourtsInRegion(CAMDEN);
+    assert.equal(first.ok, true);
+    if (first.ok) assert.equal(first.fromCache, false);
+    assert.equal(calls, 1);
+
+    const repeated = await fetchCourtsInRegion(CAMDEN, { nowMs: Date.now() + 1_000 });
+    assert.equal(repeated.ok, true);
+    if (repeated.ok) assert.equal(repeated.fromCache, true);
+    assert.equal(calls, 1);
+
+    const otherArea = await fetchCourtsInRegion(MARLTON, { nowMs: Date.now() + 1_000 });
+    assert.equal(otherArea.ok, true);
+    if (otherArea.ok) assert.equal(otherArea.fromCache, false);
+    assert.equal(calls, 2);
+
+    const refreshed = await fetchCourtsInRegion(CAMDEN, {
+      nowMs: Date.now() + OVERPASS_DISCOVERY_REFRESH_MS + 1_000,
+    });
+    assert.equal(refreshed.ok, true);
+    if (refreshed.ok) assert.equal(refreshed.fromCache, false);
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    __resetOverpassCourtsTestState();
+  }
+});
