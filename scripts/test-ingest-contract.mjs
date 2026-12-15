@@ -10,6 +10,7 @@ import {
   createIngestCooldownBook,
   ingestCooldownBlock,
   interpretSupabaseFunctionInvoke,
+  isTemporaryIngestBatchFailure,
   onIngestBatchResult,
   readFunctionInvokePayload,
   recordIngestCooldown,
@@ -75,7 +76,7 @@ test('HTTP 503 with ok:false becomes a failed ingest result when the body is alr
   }
 });
 
-test('a failed batch starts the 30s cooldown and the next search retries only missing ids', () => {
+test('an unrecognized batch failure still stops later batches and retries the missing ids', () => {
   const discovered = ['osm-way-1', 'osm-way-2', 'osm-way-3', 'osm-way-4', 'osm-way-5', 'osm-way-6'];
   const batches = chunkIdentities(listOsmIdentitiesForIngest(discovered), 2);
   const now = 1_700_000_000_000;
@@ -113,6 +114,75 @@ test('a failed batch starts the 30s cooldown and the next search retries only mi
     { type: 'way', id: 5 },
     { type: 'way', id: 6 },
   ]);
+});
+
+test('overpass_unavailable stops later batches in the same search', () => {
+  const discovered = ['osm-way-1', 'osm-way-2', 'osm-way-3', 'osm-way-4', 'osm-way-5', 'osm-way-6'];
+  const batches = chunkIdentities(listOsmIdentitiesForIngest(discovered), 2);
+  const now = 1_700_000_000_000;
+  let cooldownUntil = 0;
+  const called = [];
+  let dbIds = [];
+
+  for (const batch of batches) {
+    called.push(batch.map((identity) => identity.id));
+    const failed = batch.some((identity) => identity.id === 3);
+    const error = failed ? 'overpass_unavailable' : null;
+    if (!failed) {
+      dbIds = dbIds.concat(batch.map((identity) => `osm-${identity.type}-${identity.id}`));
+    }
+    assert.equal(isTemporaryIngestBatchFailure(error), false);
+    const step = onIngestBatchResult(now, !failed, error);
+    if (step.cooldownUntil) cooldownUntil = step.cooldownUntil;
+    if (!step.continueLoop) break;
+  }
+
+  assert.deepEqual(called, [
+    [1, 2],
+    [3, 4],
+  ]);
+  assert.deepEqual(dbIds, ['osm-way-1', 'osm-way-2']);
+  assert.equal(cooldownUntil, now + INGEST_COOLDOWN_MS);
+
+  const retry = listOsmIdentitiesForIngest(discovered, dbIds);
+  assert.deepEqual(retry, [
+    { type: 'way', id: 3 },
+    { type: 'way', id: 4 },
+    { type: 'way', id: 5 },
+    { type: 'way', id: 6 },
+  ]);
+});
+
+test('a rate limit still stops later batches', () => {
+  const discovered = ['osm-way-1', 'osm-way-2', 'osm-way-3', 'osm-way-4', 'osm-way-5', 'osm-way-6'];
+  const batches = chunkIdentities(listOsmIdentitiesForIngest(discovered), 2);
+  const now = 1_700_000_000_000;
+  const called = [];
+  let dbIds = [];
+  let stopped = false;
+
+  for (const batch of batches) {
+    called.push(batch.map((identity) => identity.id));
+    const rateLimited = batch.some((identity) => identity.id === 3);
+    const error = rateLimited ? 'rate_limited' : null;
+    if (!rateLimited) {
+      dbIds = dbIds.concat(batch.map((identity) => `osm-${identity.type}-${identity.id}`));
+    }
+    assert.equal(isTemporaryIngestBatchFailure(error), false);
+    const step = onIngestBatchResult(now, !rateLimited, error);
+    if (!step.continueLoop) {
+      stopped = true;
+      assert.equal(step.cooldownUntil, now + INGEST_COOLDOWN_MS);
+      break;
+    }
+  }
+
+  assert.equal(stopped, true);
+  assert.deepEqual(called, [
+    [1, 2],
+    [3, 4],
+  ]);
+  assert.deepEqual(dbIds, ['osm-way-1', 'osm-way-2']);
 });
 
 test('a failed Camden ingest blocks only Camden, and a 429 blocks Marlton too', () => {

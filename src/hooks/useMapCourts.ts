@@ -428,22 +428,28 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
             for (const batch of chunkIdentities(elements, DISCOVERED_COURT_ID_CAP)) {
               if (!searchStillCurrent()) break;
               const ingest = await upsertDiscoveredCourtIds(batch);
-              const step = onIngestBatchResult(Date.now(), ingest.ok);
-              if (!step.continueLoop) {
-                if (!ingest.ok) {
-                  recordIngestCooldown(
-                    ingestCooldownsRef.current,
-                    justKey,
-                    Date.now(),
-                    ingest.error
-                  );
-                }
+              const step = onIngestBatchResult(
+                Date.now(),
+                ingest.ok,
+                ingest.ok ? null : ingest.error
+              );
+              if (!ingest.ok) {
+                // Cooldown applies to the next search. overpass_unavailable stops
+                // this search. A client network miss can still try the next batch.
+                recordIngestCooldown(
+                  ingestCooldownsRef.current,
+                  justKey,
+                  Date.now(),
+                  ingest.error
+                );
                 if (__DEV__) {
-                  console.log('[courts] ingest skipped or failed', {
-                    error: ingest.ok ? null : ingest.error,
+                  console.log('[courts] ingest batch failed', {
+                    error: ingest.error,
+                    continueLoop: step.continueLoop,
                   });
                 }
-                break;
+                if (!step.continueLoop) break;
+                continue;
               }
 
               // Show each batch as it lands so a dense city is not stuck at the first 40.

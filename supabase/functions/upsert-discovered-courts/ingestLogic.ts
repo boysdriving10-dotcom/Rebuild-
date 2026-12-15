@@ -7,7 +7,19 @@ export const GLOBAL_RATE_LIMIT_MAX_REQUESTS = 100;
 export const GLOBAL_RATE_LIMIT_WINDOW_SECONDS = 600;
 /** Re-fetch existing verified courts at most once per week. */
 export const COURT_REFRESH_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
-export const OVERPASS_TIMEOUT_MS = 15_000;
+/**
+ * Abort one mirror re-fetch after this long.
+ * The id query allows 25s (`[timeout:25]`), and the phone allows 20s for discovery.
+ * 30s lets that query finish and the body arrive instead of dropping a list the
+ * client already fetched.
+ */
+export const OVERPASS_TIMEOUT_MS = 30_000;
+/**
+ * Wall-clock budget for every mirror tried by one re-fetch.
+ * The function returns overpass_unavailable when this deadline passes, before
+ * the 150s gateway timeout. A new mirror is not started after it expires.
+ */
+export const OVERPASS_SEQUENCE_DEADLINE_MS = 40_000;
 
 /** Leisure values that credibly describe a basketball court / pitch facility. */
 const CREDIBLE_COURT_LEISURE = new Set([
@@ -614,28 +626,113 @@ function attemptFromProbe(endpoint: string, probe: MirrorProbe, error?: Overpass
   });
 }
 
+/** Remaining wall-clock time for the next mirror. Does not use reported durations. */
+function mirrorTimeoutFromClock(
+  startedAt: number,
+  now: number,
+  deadlineMs: number,
+  perAttemptTimeoutMs: number
+): { start: boolean; timeoutMs: number } {
+  const remaining = deadlineMs - (now - startedAt);
+  if (remaining <= 0) return { start: false, timeoutMs: 0 };
+  return { start: true, timeoutMs: Math.min(perAttemptTimeoutMs, remaining) };
+}
+
 /**
- * Try each mirror until one returns elements.
- * An empty HTTP 200 continues to the next mirror. Every mirror empty means the
- * IDs were not found. Any transport failure without elements is temporary.
+ * Abort the in-flight probe at timeoutMs even if the probe ignores its own timer.
+ * timeoutMs is min(per-attempt cap, time left on the shared wall clock).
+ */
+function runBoundedProbe(
+  endpoint: string,
+  timeoutMs: number,
+  probe: (endpoint: string, timeoutMs: number, signal: AbortSignal) => Promise<MirrorProbe>
+): Promise<MirrorProbe> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+
+  return new Promise((resolve) => {
+    const finish = (result: MirrorProbe) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (!controller.signal.aborted) controller.abort();
+      resolve(result);
+    };
+
+    timer = setTimeout(() => {
+      controller.abort();
+      finish({
+        ok: false,
+        status: null,
+        duration_ms: timeoutMs,
+        error: 'timeout',
+      });
+    }, timeoutMs);
+
+    Promise.resolve()
+      .then(() => probe(endpoint, timeoutMs, controller.signal))
+      .then(
+      (result) => {
+        if (controller.signal.aborted) {
+          finish({
+            ok: false,
+            status: null,
+            duration_ms: result.duration_ms,
+            error: 'timeout',
+          });
+          return;
+        }
+        finish(result);
+      },
+      () => {
+        controller.abort();
+        finish({
+          ok: false,
+          status: null,
+          duration_ms: timeoutMs,
+          error: 'network',
+        });
+      }
+    );
+  });
+}
+
+/**
+ * Try each mirror until one returns elements or the shared wall-clock deadline
+ * passes. Fast failures move on to the next independent mirror. A new mirror
+ * is not started after the deadline. An in-flight fetch is aborted when its
+ * attempt budget ends, which is the shared deadline when that is sooner than
+ * the 30s per-mirror cap. Deadline expiry is overpass_unavailable.
  */
 export async function runOverpassMirrorSequence(
   endpoints: readonly string[],
-  probe: (endpoint: string) => Promise<MirrorProbe>
+  probe: (endpoint: string, timeoutMs: number, signal: AbortSignal) => Promise<MirrorProbe>,
+  options?: { deadlineMs?: number; perAttemptTimeoutMs?: number }
 ): Promise<MirrorSequenceResult> {
+  const deadlineMs = options?.deadlineMs ?? OVERPASS_SEQUENCE_DEADLINE_MS;
+  const perAttemptTimeoutMs = options?.perAttemptTimeoutMs ?? OVERPASS_TIMEOUT_MS;
+  const startedAt = Date.now();
   const attempts: OverpassAttempt[] = [];
 
   for (const endpoint of endpoints) {
-    const result = await probe(endpoint);
+    const budget = mirrorTimeoutFromClock(startedAt, Date.now(), deadlineMs, perAttemptTimeoutMs);
+    if (!budget.start) {
+      return { attempts, elements: null, outcome: 'unavailable', reason: 'timeout' };
+    }
+    const result = await runBoundedProbe(endpoint, budget.timeoutMs, probe);
     if (result.ok && result.elements.length > 0) {
       attempts.push(attemptFromProbe(endpoint, result));
       return { attempts, elements: result.elements, outcome: 'elements', reason: null };
     }
     if (result.ok) {
       attempts.push(attemptFromProbe(endpoint, result, 'empty'));
-      continue;
+    } else {
+      attempts.push(attemptFromProbe(endpoint, result, result.error));
     }
-    attempts.push(attemptFromProbe(endpoint, result, result.error));
+    if (Date.now() - startedAt >= deadlineMs) {
+      return { attempts, elements: null, outcome: 'unavailable', reason: 'timeout' };
+    }
   }
 
   if (attempts.length > 0 && attempts.every((attempt) => attempt.error === 'empty')) {

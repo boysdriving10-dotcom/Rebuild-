@@ -12,7 +12,6 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import {
   GLOBAL_RATE_LIMIT_MAX_REQUESTS,
   GLOBAL_RATE_LIMIT_WINDOW_SECONDS,
-  OVERPASS_TIMEOUT_MS,
   RATE_LIMIT_MAX_REQUESTS,
   RATE_LIMIT_WINDOW_SECONDS,
   OVERPASS_UNAVAILABLE_ERROR,
@@ -35,8 +34,8 @@ import {
   type OverpassElement,
 } from './ingestLogic.ts';
 
-// Same independent mirrors as the client. overpass-api.de alone often exceeds
-// OVERPASS_TIMEOUT_MS, which dropped the re-fetch after discovery succeeded.
+// Same independent mirrors as the client. The sequence keeps trying the next
+// mirror while the shared wall-clock deadline still has time left.
 const OVERPASS_ENDPOINTS = [
   'https://overpass.openstreetmap.fr/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
@@ -218,8 +217,9 @@ Deno.serve(async (request) => {
     }
 
     const query = buildOverpassIdsQuery(toFetch);
-    const overpass = await runOverpassMirrorSequence(OVERPASS_ENDPOINTS, (endpoint) =>
-      probeOverpass(endpoint, query)
+    const overpass = await runOverpassMirrorSequence(
+      OVERPASS_ENDPOINTS,
+      (endpoint, timeoutMs, signal) => probeOverpass(endpoint, query, timeoutMs, signal)
     );
     const overpassAttempts = overpass.attempts.map(publicOverpassAttempt);
     console.log(
@@ -319,11 +319,22 @@ async function loadExistingCourts(
   return parseExistingCourtsLookup(data, error);
 }
 
-async function probeOverpass(endpoint: string, query: string): Promise<MirrorProbe> {
+async function probeOverpass(
+  endpoint: string,
+  query: string,
+  timeoutMs: number,
+  signal: AbortSignal
+): Promise<MirrorProbe> {
   const started = Date.now();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
+  const abortFromParent = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener('abort', abortFromParent);
+  const timer = setTimeout(() => controller.abort(), Math.max(0, timeoutMs));
   try {
+    if (controller.signal.aborted) {
+      return { ok: false, status: null, duration_ms: Date.now() - started, error: 'timeout' };
+    }
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -335,6 +346,9 @@ async function probeOverpass(endpoint: string, query: string): Promise<MirrorPro
       signal: controller.signal,
     });
     const duration_ms = Date.now() - started;
+    if (controller.signal.aborted) {
+      return { ok: false, status: null, duration_ms, error: 'timeout' };
+    }
     if (!response.ok) {
       return { ok: false, status: response.status, duration_ms, error: 'http_error' };
     }
@@ -343,11 +357,17 @@ async function probeOverpass(endpoint: string, query: string): Promise<MirrorPro
       const elements = Array.isArray(payload.elements) ? payload.elements : [];
       return { ok: true, status: response.status, duration_ms, elements };
     } catch {
-      return { ok: false, status: response.status, duration_ms, error: 'invalid_json' };
+      return {
+        ok: false,
+        status: response.status,
+        duration_ms: Date.now() - started,
+        error: controller.signal.aborted ? 'timeout' : 'invalid_json',
+      };
     }
   } catch (err) {
     const duration_ms = Date.now() - started;
-    const aborted = err instanceof Error && err.name === 'AbortError';
+    const aborted =
+      controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
     return {
       ok: false,
       status: null,
@@ -356,6 +376,7 @@ async function probeOverpass(endpoint: string, query: string): Promise<MirrorPro
     };
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener('abort', abortFromParent);
   }
 }
 

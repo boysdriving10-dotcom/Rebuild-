@@ -7,6 +7,8 @@ import test from 'node:test';
 
 import {
   COURT_REFRESH_AFTER_MS,
+  OVERPASS_SEQUENCE_DEADLINE_MS,
+  OVERPASS_TIMEOUT_MS,
   GLOBAL_RATE_LIMIT_MAX_REQUESTS,
   GLOBAL_RATE_LIMIT_WINDOW_SECONDS,
   RATE_LIMIT_MAX_REQUESTS,
@@ -644,6 +646,136 @@ test('first Overpass mirror fails and the second succeeds', async () => {
   assert.equal(sequence.attempts[1].status, 200);
   assert.equal(sequence.attempts[1].duration_ms, 400);
   assert.equal(sequence.elements?.length, 1);
+});
+
+test('Overpass re-fetch abort outlasts discovery and the id-query timeout', () => {
+  assert.equal(OVERPASS_TIMEOUT_MS, 30_000);
+  assert.ok(OVERPASS_TIMEOUT_MS >= 20_000);
+  assert.ok(OVERPASS_TIMEOUT_MS > 25_000);
+  assert.equal(OVERPASS_SEQUENCE_DEADLINE_MS, 40_000);
+  assert.ok(OVERPASS_SEQUENCE_DEADLINE_MS < 150_000);
+});
+
+function hangUntilAbort(signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+}
+
+test('primary failure uses one backup and does not try a third mirror', async () => {
+  const called = [];
+  const sequence = await runOverpassMirrorSequence(
+    [DE, FR, 'https://overpass.kumi.systems/api/interpreter'],
+    async (endpoint, timeoutMs) => {
+      called.push({ endpoint, timeoutMs });
+      if (endpoint === DE) {
+        return { ok: false, status: 504, duration_ms: 1_200, error: 'timeout' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        duration_ms: 400,
+        elements: [
+          {
+            type: 'way',
+            id: 1,
+            center: { lat: 40.7, lon: -73.99 },
+            tags: { leisure: 'pitch', sport: 'basketball' },
+          },
+        ],
+      };
+    }
+  );
+
+  assert.equal(sequence.outcome, 'elements');
+  assert.equal(sequence.elements?.length, 1);
+  assert.deepEqual(
+    called.map((call) => call.endpoint),
+    [DE, FR]
+  );
+  assert.deepEqual(
+    called.map((call) => call.timeoutMs),
+    [30_000, 30_000]
+  );
+});
+
+test('a hanging mirror is aborted on the wall clock, not after its reported duration', async () => {
+  const started = Date.now();
+  let calls = 0;
+  let sawAbort = false;
+  const sequence = await runOverpassMirrorSequence(
+    [DE, FR, 'https://overpass.kumi.systems/api/interpreter'],
+    async (_endpoint, _timeoutMs, signal) => {
+      calls += 1;
+      signal.addEventListener('abort', () => {
+        sawAbort = true;
+      });
+      await hangUntilAbort(signal);
+      return { ok: false, status: null, duration_ms: 30_000, error: 'network' };
+    },
+    { deadlineMs: 180, perAttemptTimeoutMs: 30_000 }
+  );
+  const elapsed = Date.now() - started;
+
+  assert.equal(sequence.outcome, 'unavailable');
+  assert.equal(sequence.reason, 'timeout');
+  assert.equal(sequence.elements, null);
+  assert.equal(calls, 1);
+  assert.equal(sawAbort, true);
+  assert.ok(elapsed >= 140, `elapsed ${elapsed}`);
+  assert.ok(elapsed < 1_000, `elapsed ${elapsed}`);
+});
+
+test('fast failures try later mirrors inside the same deadline', async () => {
+  const endpoints = [DE, FR, 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+  const called = [];
+  const started = Date.now();
+  const sequence = await runOverpassMirrorSequence(
+    endpoints,
+    async (endpoint) => {
+      called.push(endpoint);
+      return { ok: false, status: 502, duration_ms: 40_000, error: 'http_error' };
+    },
+    { deadlineMs: 300, perAttemptTimeoutMs: 30_000 }
+  );
+  const elapsed = Date.now() - started;
+
+  assert.deepEqual(called, endpoints);
+  assert.equal(sequence.outcome, 'unavailable');
+  assert.equal(sequence.reason, 'http_error');
+  assert.ok(elapsed < 300, `elapsed ${elapsed}`);
+});
+
+test('a quick failure still leaves time for another mirror before the deadline', async () => {
+  const deadlineMs = 200;
+  const called = [];
+  const started = Date.now();
+  const sequence = await runOverpassMirrorSequence(
+    [DE, FR, 'https://overpass.kumi.systems/api/interpreter'],
+    async (endpoint, timeoutMs, signal) => {
+      called.push({ endpoint, at: Date.now() - started });
+      if (endpoint === DE) {
+        return { ok: false, status: 502, duration_ms: 40_000, error: 'http_error' };
+      }
+      await hangUntilAbort(signal);
+      return { ok: false, status: null, duration_ms: timeoutMs, error: 'network' };
+    },
+    { deadlineMs, perAttemptTimeoutMs: 30_000 }
+  );
+  const elapsed = Date.now() - started;
+
+  assert.equal(called[0].endpoint, DE);
+  assert.equal(called[1].endpoint, FR);
+  assert.ok(called.length >= 2);
+  assert.ok(called.every((call) => call.at < deadlineMs + 40), JSON.stringify(called));
+  assert.equal(sequence.outcome, 'unavailable');
+  assert.equal(sequence.reason, 'timeout');
+  assert.ok(elapsed >= 140, `elapsed ${elapsed}`);
+  assert.ok(elapsed < 1_000, `elapsed ${elapsed}`);
 });
 
 test('all Overpass mirrors failing is a temporary miss, not a rejection', async () => {

@@ -107,17 +107,38 @@ export function interpretSupabaseFunctionInvoke(result: {
 }
 
 /**
+ * Batch errors where a later chunk may still succeed without another paid
+ * Overpass outage. overpass_unavailable is not included: that request already
+ * used the shared mirror deadline, and another batch would spend another rate-limit call.
+ */
+const TEMPORARY_INGEST_BATCH_ERRORS = new Set([
+  'Court discovery failed.',
+  'Network error. Check your connection and try again.',
+]);
+
+export function isTemporaryIngestBatchFailure(error: string | null | undefined): boolean {
+  return typeof error === 'string' && TEMPORARY_INGEST_BATCH_ERRORS.has(error);
+}
+
+/**
  * One step of the map ingest loop.
- * A failed batch starts the 30-second cooldown and stops. Success continues.
+ * Success continues.
+ * A client network miss records the 30-second cooldown and still lets later
+ * batches in this search run. overpass_unavailable, rate limits, auth failures,
+ * and any unrecognized failure stop the loop so the same outage is not retried.
  */
 export function onIngestBatchResult(
   now: number,
-  outcomeOk: boolean
+  outcomeOk: boolean,
+  error?: string | null
 ): { cooldownUntil: number | null; continueLoop: boolean } {
-  if (!outcomeOk) {
-    return { cooldownUntil: now + INGEST_COOLDOWN_MS, continueLoop: false };
+  if (outcomeOk) {
+    return { cooldownUntil: null, continueLoop: true };
   }
-  return { cooldownUntil: null, continueLoop: true };
+  return {
+    cooldownUntil: now + INGEST_COOLDOWN_MS,
+    continueLoop: isTemporaryIngestBatchFailure(error),
+  };
 }
 
 const INGEST_RATE_LIMIT_ERRORS = new Set(['rate_limited', 'global_rate_limited']);
