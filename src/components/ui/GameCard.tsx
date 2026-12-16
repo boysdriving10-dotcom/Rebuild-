@@ -40,6 +40,7 @@ export function GameCard({
       <View style={styles.titleBlock}>
         <Text style={styles.courtName} numberOfLines={1}>
           {game.courtName}
+          {game.courtUnverified ? <Text style={styles.unverified}> Unverified</Text> : null}
         </Text>
         {!!game.courtAddress && (
           <Text style={styles.courtAddress} numberOfLines={2}>
@@ -103,6 +104,11 @@ const styles = StyleSheet.create({
   courtName: {
     color: Colors.text,
     fontSize: FontSize.lg,
+    fontWeight: '700',
+  },
+  unverified: {
+    color: Colors.textSecondary,
+    fontSize: FontSize.sm,
     fontWeight: '700',
   },
   courtAddress: {

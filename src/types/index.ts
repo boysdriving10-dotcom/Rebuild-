@@ -15,6 +15,8 @@ export type Game = {
   hostUsername: string;
   playerIds: string[];
   status: string;
+  /** True only when the game was created at an unverified discovery. */
+  courtUnverified: boolean;
 };
 
 export type Court = {
@@ -42,6 +44,8 @@ export type CreateGameInput = {
   courtLatitude: number;
   courtLongitude: number;
   courtAddress: string;
+  /** Omitted or false for verified courts, fallback courts, and existing games. */
+  courtUnverified?: boolean;
   date: string;
   time: string;
   maxPlayers: number;

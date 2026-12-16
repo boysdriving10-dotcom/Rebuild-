@@ -1,27 +1,15 @@
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  gameInsertFromInput,
+  mapGameRowToGame,
+  type GameRow,
+} from './gameRecord.ts';
 import type { CreateGameInput, Game } from '@/types';
 
-export type GamesApiResult<T> = { ok: true; data: T } | { ok: false; error: string };
+export type { GameRow };
+export { courtUnverifiedFromRow, gameInsertFromInput, mapGameRowToGame } from './gameRecord.ts';
 
-type GameRow = {
-  id: string;
-  host_id: string;
-  host_username: string;
-  court_id: string;
-  court_name: string;
-  court_latitude: number;
-  court_longitude: number;
-  court_address: string;
-  date: string;
-  time: string;
-  max_players: number;
-  current_players: number;
-  is_public: boolean;
-  status: string;
-  created_at?: string;
-  updated_at?: string;
-  game_players?: { user_id: string }[] | null;
-};
+export type GamesApiResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
 type MembershipUpdate = {
   currentPlayers: number;
@@ -29,34 +17,8 @@ type MembershipUpdate = {
   playerIds: string[];
 };
 
-/** Map a public.games row to the app Game shape (distance is client-only). */
-export function mapGameRowToGame(row: GameRow): Game {
-  return {
-    id: row.id,
-    courtId: row.court_id,
-    courtName: row.court_name,
-    courtLatitude: Number(row.court_latitude),
-    courtLongitude: Number(row.court_longitude),
-    courtAddress: row.court_address || 'Address unavailable',
-    distance: 'Nearby',
-    time: row.time,
-    date: row.date,
-    currentPlayers: row.current_players,
-    maxPlayers: row.max_players,
-    isPublic: row.is_public,
-    hostId: row.host_id,
-    hostUsername: row.host_username,
-    status: row.status,
-    playerIds: playerIdsFromRow(row),
-  };
-}
-
-function playerIdsFromRow(row: GameRow): string[] {
-  const ids = (row.game_players ?? [])
-    .map((player) => player.user_id)
-    .filter((id) => typeof id === 'string' && id.length > 0);
-  return ids.length > 0 ? ids : [row.host_id];
-}
+const GAME_COLUMNS =
+  'id, host_id, host_username, court_id, court_name, court_latitude, court_longitude, court_address, court_unverified, date, time, max_players, current_players, is_public, status, created_at, updated_at';
 
 function parseMembershipUpdate(data: unknown): MembershipUpdate | null {
   if (!data || typeof data !== 'object') return null;
@@ -127,24 +89,8 @@ export async function createGameInDatabase(
 
   const { data, error } = await supabase
     .from('games')
-    .insert({
-      host_id: user.id,
-      host_username: hostUsername,
-      court_id: input.courtId,
-      court_name: input.courtName,
-      court_latitude: input.courtLatitude,
-      court_longitude: input.courtLongitude,
-      court_address: input.courtAddress || 'Address unavailable',
-      date: input.date,
-      time: input.time,
-      max_players: input.maxPlayers,
-      current_players: 1,
-      is_public: input.isPublic,
-      status: 'open',
-    })
-    .select(
-      'id, host_id, host_username, court_id, court_name, court_latitude, court_longitude, court_address, date, time, max_players, current_players, is_public, status, created_at, updated_at'
-    )
+    .insert(gameInsertFromInput(input, { id: user.id, username: hostUsername }))
+    .select(GAME_COLUMNS)
     .single();
 
   if (error || !data) {
@@ -165,9 +111,7 @@ export async function fetchPublicGames(): Promise<GamesApiResult<Game[]>> {
 
   const { data, error } = await supabase
     .from('games')
-    .select(
-      'id, host_id, host_username, court_id, court_name, court_latitude, court_longitude, court_address, date, time, max_players, current_players, is_public, status, created_at, updated_at, game_players(user_id)'
-    )
+    .select(`${GAME_COLUMNS}, game_players(user_id)`)
     .eq('is_public', true)
     .in('status', ['open', 'full'])
     .order('created_at', { ascending: false })

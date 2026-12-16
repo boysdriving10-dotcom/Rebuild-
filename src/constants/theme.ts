@@ -19,6 +19,8 @@ export const Colors = {
   white: '#FFFFFF',
   black: '#000000',
   mapMarker: '#FF6B00',
+  /** Cool gray pin for credible discoveries. Distinct from verified pins. */
+  mapMarkerUnverified: '#8AA0B4',
   inputBackground: '#1C1C1E',
   tabInactive: '#8E8E93',
 } as const;

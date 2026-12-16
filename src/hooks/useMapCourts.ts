@@ -7,11 +7,19 @@ import {
   fetchCourtsInRegion,
   getBoundsCacheKey,
   getCachedCourts,
+  getCachedDiscoveries,
   isRegionTooZoomedOut,
   regionToBBox,
   withCourtLoadDiag,
   type BBox,
+  type CredibleDiscovery,
 } from '@/data/overpassCourts';
+import {
+  reduceUnverifiedLayer,
+  regionRequestedDuringVerifiedFetch,
+  type UnverifiedLayerEvent,
+  type UnverifiedLayerState,
+} from '@/data/unverifiedLayer';
 import {
   createIngestCooldownBook,
   ingestCooldownBlock,
@@ -175,6 +183,8 @@ function setCachedVerifiedCourts(region: Region, courts: Court[]) {
 
 export type MapCourtsState = {
   courts: Court[];
+  /** Credible Overpass discoveries. Never merged into `courts`. */
+  discoveries: CredibleDiscovery[];
   loading: boolean;
   error: string | null;
   zoomedOut: boolean;
@@ -188,6 +198,7 @@ export { mergeCourtsWithFallback };
 
 export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const [courts, setCourts] = useState<Court[]>([]);
+  const [discoveries, setDiscoveries] = useState<CredibleDiscovery[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [zoomedOut, setZoomedOut] = useState(false);
@@ -197,6 +208,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
   const regionRef = useRef(_initialRegion);
   const courtsRef = useRef<Court[]>([]);
+  const layerRef = useRef<UnverifiedLayerState>({ searchKey: null, discoveries: [] });
   const loadingRef = useRef(false);
   const pendingRegionRef = useRef<Region | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -219,12 +231,26 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     [publishDiag]
   );
 
+  const commitLayer = useCallback((event: UnverifiedLayerEvent) => {
+    const next = reduceUnverifiedLayer(layerRef.current, event);
+    layerRef.current = next;
+    setDiscoveries(next.discoveries);
+  }, []);
+
+  const syncDiscoveriesToVerified = useCallback(() => {
+    commitLayer({
+      type: 'verified-refreshed',
+      verifiedIds: courtsRef.current.map((court) => court.id),
+    });
+  }, [commitLayer]);
+
   const applyVerifiedToMap = useCallback(
     (region: Region, verified: Court[], showDiag: boolean, emptyDiag?: string | null) => {
       const bbox = regionToBBox(region);
       const next = mergeCourtsWithFallback(courtsRef.current, verified, bbox);
       courtsRef.current = next;
       setCourts(next);
+      syncDiscoveriesToVerified();
       if (next.length > 0) {
         setError(null);
       } else if (showDiag && emptyDiag) {
@@ -238,7 +264,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       )} in=${diagPins(verified)} next=${diagPins(next)}`;
       publishDiag(line);
     },
-    [publishDiag]
+    [publishDiag, syncDiscoveriesToVerified]
   );
 
   const runSearch = useCallback(async (region: Region, opts?: { force?: boolean }) => {
@@ -247,6 +273,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     if (isRegionTooZoomedOut(region)) {
       setZoomedOut(true);
       setError(null);
+      commitLayer({ type: 'cleared' });
       const line = `src=zoom box=${diagBox(regionToBBox(region))}`;
       publishDiag(line);
       return;
@@ -254,12 +281,19 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
     setZoomedOut(false);
 
-    // If busy, queue latest area — do not abort mid-flight (keeps markers stable).
+    // If busy, queue latest area — do not abort mid-flight (keeps verified markers stable).
+    // A genuinely new bounds key still drops unverified pins immediately.
     if (loadingRef.current) {
       pendingRegionRef.current = region;
+      const requestedKey = getBoundsCacheKey(regionToBBox(region));
+      const nextLayer = regionRequestedDuringVerifiedFetch(layerRef.current, requestedKey);
+      if (nextLayer !== layerRef.current) {
+        layerRef.current = nextLayer;
+        setDiscoveries(nextLayer.discoveries);
+      }
       if (__DEV__) {
         console.log('[courts] search skipped because another request is loading', {
-          key: getBoundsCacheKey(regionToBBox(region)),
+          key: requestedKey,
         });
       }
       return;
@@ -283,10 +317,14 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
           ).length
         : 0;
 
+    const searchKey = getBoundsCacheKey(bboxNow);
+    commitLayer({ type: 'region', key: searchKey });
+
     if (verifiedHit) {
       const next = mergeCourtsWithFallback([], cached as Court[], bboxNow);
       courtsRef.current = next;
       setCourts(next);
+      syncDiscoveriesToVerified();
       setError(null);
       const line = `s${searchIdRef.current} src=cache box=${diagBox(bboxNow)} next=${diagPins(next)} ref=${courtsRef.current.length}`;
       publishDiag(line);
@@ -301,6 +339,16 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         overpassDiscoveryFresh,
       })
     ) {
+      const cachedDiscoveries = getCachedDiscoveries(region) ?? [];
+      const verifiedIds = courtsRef.current.map((court) => court.id);
+      queueMicrotask(() => {
+        commitLayer({
+          type: 'discoveries',
+          key: searchKey,
+          discoveries: cachedDiscoveries,
+          verifiedIds,
+        });
+      });
       return;
     }
 
@@ -359,6 +407,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       if (next.length > 0) {
         courtsRef.current = next;
         setCourts(next);
+        syncDiscoveriesToVerified();
         setError(null);
         if (__DEV__) {
           console.log('[courts] DB load failed — showing in-bounds courts', {
@@ -369,6 +418,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       } else {
         courtsRef.current = [];
         setCourts([]);
+        syncDiscoveriesToVerified();
         setError(showDiag ? withCourtLoadDiag(dbResult.error, 'db') : dbResult.error);
       }
       const line = diagOnScreen(
@@ -410,6 +460,12 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         });
 
         if (discovery.ok && searchStillCurrent()) {
+          commitLayer({
+            type: 'discoveries',
+            key: justKey,
+            discoveries: discovery.discoveries,
+            verifiedIds: courtsRef.current.map((court) => court.id),
+          });
           const knownIds = verified.map((c) => c.id);
           const elements = listOsmIdentitiesForIngest(
             courtsInBBox(discovery.courts, bbox).map((c) => c.id),
@@ -493,7 +549,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
         void runSearch(pending);
       }
     }
-  }, [applyVerifiedToMap, publishCoolDiag, publishDiag]);
+  }, [applyVerifiedToMap, commitLayer, publishCoolDiag, publishDiag, syncDiscoveriesToVerified]);
 
   const onRegionChangeComplete = useCallback(
     (region: Region) => {
@@ -529,6 +585,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
 
   return {
     courts,
+    discoveries,
     loading,
     error,
     zoomedOut,

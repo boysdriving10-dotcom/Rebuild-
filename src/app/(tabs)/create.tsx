@@ -33,6 +33,12 @@ function paramString(value: string | string[] | undefined): string {
   return value?.trim() ?? '';
 }
 
+/** Route flag from the map. Absent, false, and any other value stay verified. */
+function unverifiedFromParam(value: string | string[] | undefined): boolean {
+  const raw = paramString(value).toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
 export default function CreateGameScreen() {
   const params = useLocalSearchParams<{
     courtId?: string;
@@ -40,6 +46,7 @@ export default function CreateGameScreen() {
     latitude?: string;
     longitude?: string;
     address?: string;
+    unverified?: string;
   }>();
   const { user } = useAuth();
   const { createGame } = useGames();
@@ -61,6 +68,8 @@ export default function CreateGameScreen() {
       activeGameIds: [],
     };
   }, [params.courtId, params.courtName, params.latitude, params.longitude, params.address]);
+
+  const courtUnverified = unverifiedFromParam(params.unverified);
 
   const [resolvedAddress, setResolvedAddress] = useState<string | null>(null);
 
@@ -123,6 +132,7 @@ export default function CreateGameScreen() {
         courtLatitude: selectedCourt.latitude,
         courtLongitude: selectedCourt.longitude,
         courtAddress: selectedCourt.address,
+        courtUnverified,
         date: scheduledDateFromOption(date),
         time,
         maxPlayers,
@@ -167,6 +177,7 @@ export default function CreateGameScreen() {
               <View style={[styles.option, styles.optionSelected]}>
                 <Text style={[styles.optionText, styles.optionTextSelected]}>
                   {selectedCourt.name}
+                  {courtUnverified ? <Text style={styles.unverified}> Unverified</Text> : null}
                 </Text>
                 <Text style={styles.optionMeta} numberOfLines={2}>
                   {selectedCourt.address}
@@ -298,6 +309,11 @@ const styles = StyleSheet.create({
   },
   optionTextSelected: {
     color: Colors.text,
+  },
+  unverified: {
+    color: Colors.textSecondary,
+    fontSize: FontSize.sm,
+    fontWeight: '700',
   },
   optionMeta: {
     color: Colors.textSecondary,

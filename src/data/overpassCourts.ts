@@ -1,5 +1,6 @@
 import type { Region } from 'react-native-maps';
 
+import { hasBasketballEvidence } from '../../supabase/functions/_shared/basketballEvidence.ts';
 import type { Court } from '@/types';
 
 function isDevLog(): boolean {
@@ -57,12 +58,25 @@ type OverpassElement = {
   tags?: Record<string, string>;
 };
 
+/**
+ * A credible Overpass node or way kept separate from verified map pins.
+ * Tags are a copy. Verified court state does not include this type.
+ */
+export type CredibleDiscovery = {
+  id: string;
+  latitude: number;
+  longitude: number;
+  name: string;
+  tags: Record<string, string>;
+};
+
 type OverpassResponse = {
   elements?: OverpassElement[];
 };
 
 type CacheEntry = {
   courts: Court[];
+  discoveries: CredibleDiscovery[];
   savedAt: number;
   /** Exact bounds that were queried. The cache key is rounded and can collide. */
   bbox: BBox;
@@ -112,7 +126,7 @@ export function bboxCovers(outer: BBox, inner: BBox): boolean {
   );
 }
 
-export function getCachedCourts(region: Region, nowMs: number = Date.now()): Court[] | null {
+function readFreshCache(region: Region, nowMs: number): CacheEntry | null {
   const bbox = regionToBBox(region);
   const key = getBoundsCacheKey(bbox);
   const entry = courtsCache.get(key);
@@ -124,13 +138,27 @@ export function getCachedCourts(region: Region, nowMs: number = Date.now()): Cou
   // Same rounded key can be a smaller viewport. Don't reuse a result that
   // never searched the area the user is looking at now.
   if (!bboxCovers(entry.bbox, bbox)) return null;
-  return entry.courts;
+  return entry;
 }
 
-function setCachedCourts(region: Region, courts: Court[]) {
+export function getCachedCourts(region: Region, nowMs: number = Date.now()): Court[] | null {
+  const entry = readFreshCache(region, nowMs);
+  return entry ? entry.courts : null;
+}
+
+/** Credible discoveries stored with the same two-minute Overpass cache entry. */
+export function getCachedDiscoveries(
+  region: Region,
+  nowMs: number = Date.now()
+): CredibleDiscovery[] | null {
+  const entry = readFreshCache(region, nowMs);
+  return entry ? entry.discoveries : null;
+}
+
+function setCachedCourts(region: Region, courts: Court[], discoveries: CredibleDiscovery[]) {
   const bbox = regionToBBox(region);
   const key = getBoundsCacheKey(bbox);
-  courtsCache.set(key, { courts, savedAt: Date.now(), bbox });
+  courtsCache.set(key, { courts, discoveries, savedAt: Date.now(), bbox });
 }
 
 /** Names that are too generic to prefer over place/street context. */
@@ -319,6 +347,51 @@ function elementToCourt(el: OverpassElement): Court | null {
   };
 }
 
+/**
+ * Filter a discovery payload with the shared basketball evidence rules.
+ * Node and way ids stay in the existing osm-node / osm-way form.
+ * Relations are omitted, matching the current discovery query.
+ * The input elements and their tag objects are not modified.
+ */
+export function filterCredibleDiscoveries(elements: readonly OverpassElement[]): CredibleDiscovery[] {
+  const discoveries: CredibleDiscovery[] = [];
+
+  for (const el of elements) {
+    if (el.type !== 'node' && el.type !== 'way') continue;
+    if (!Number.isInteger(el.id) || el.id <= 0) continue;
+
+    const tags = el.tags ?? {};
+    if (!hasBasketballEvidence(tags)) continue;
+
+    const latitude = el.lat ?? el.center?.lat;
+    const longitude = el.lon ?? el.center?.lon;
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') continue;
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) continue;
+
+    discoveries.push({
+      id: `osm-${el.type}-${el.id}`,
+      latitude,
+      longitude,
+      name: buildDisplayName(tags),
+      tags: { ...tags },
+    });
+  }
+
+  return discoveries;
+}
+
+/** Court shape for a discovery pin. Not written into the verified court list. */
+export function courtFromCredibleDiscovery(discovery: CredibleDiscovery): Court {
+  return {
+    id: discovery.id,
+    name: discovery.name,
+    latitude: discovery.latitude,
+    longitude: discovery.longitude,
+    address: buildAddress(discovery.tags),
+    activeGameIds: [],
+  };
+}
+
 export function dedupeCourts(courts: Court[]): Court[] {
   const seen = new Set<string>();
   const out: Court[] = [];
@@ -358,7 +431,15 @@ out center;
 }
 
 export type FetchCourtsResult =
-  | { ok: true; courts: Court[]; fromCache: boolean; /** Present when HTTP 200 yielded no usable courts. */ emptyDiag?: string }
+  | {
+      ok: true;
+      courts: Court[];
+      /** Credible discoveries from the same response. Ingest still uses `courts`. */
+      discoveries: CredibleDiscovery[];
+      fromCache: boolean;
+      /** Present when HTTP 200 yielded no usable courts. */
+      emptyDiag?: string;
+    }
   | {
       ok: false;
       error: string;
@@ -433,7 +514,7 @@ function errorMessageForStatus(status: number): string {
 }
 
 type AttemptResult =
-  | { ok: true; courts: Court[]; emptyDiag?: string }
+  | { ok: true; courts: Court[]; discoveries: CredibleDiscovery[]; emptyDiag?: string }
   | { ok: false; retryable: boolean; error: string; diag?: string };
 
 async function fetchOnce(
@@ -494,7 +575,9 @@ async function fetchOnce(
       };
     }
 
-    const mapped = (payload.elements ?? [])
+    const elements = payload.elements ?? [];
+    const discoveries = filterCredibleDiscoveries(elements);
+    const mapped = elements
       .map(elementToCourt)
       .filter((c): c is Court => c !== null);
     const courts = dedupeCourts(mapped);
@@ -502,10 +585,11 @@ async function fetchOnce(
       return {
         ok: true,
         courts,
+        discoveries,
         emptyDiag: formatCourtLoadDiag({ host, category: 'empty' }),
       };
     }
-    return { ok: true, courts };
+    return { ok: true, courts, discoveries };
   } catch (err) {
     if (externalSignal?.aborted) {
       return { ok: false, retryable: false, error: 'Request cancelled.' };
@@ -565,7 +649,7 @@ export async function fetchCourtsInRegion(
   options?: { signal?: AbortSignal; force?: boolean; nowMs?: number }
 ): Promise<FetchCourtsResult> {
   if (isRegionTooZoomedOut(region)) {
-    return { ok: true, courts: [], fromCache: false };
+    return { ok: true, courts: [], discoveries: [], fromCache: false };
   }
 
   const now = options?.nowMs ?? Date.now();
@@ -581,7 +665,12 @@ export async function fetchCourtsInRegion(
           count: cached.length,
         });
       }
-      return { ok: true, courts: cached, fromCache: true };
+      return {
+        ok: true,
+        courts: cached,
+        discoveries: getCachedDiscoveries(region, now) ?? [],
+        fromCache: true,
+      };
     }
   }
 
@@ -626,7 +715,7 @@ export async function fetchCourtsInRegion(
       overpassCooldownUntilByKey.delete(boundsKey);
       // Do not cache empty lists — keeps fallback available on the next pass.
       if (result.courts.length > 0) {
-        setCachedCourts(region, result.courts);
+        setCachedCourts(region, result.courts, result.discoveries);
       }
       if (isDevLog()) {
         console.log('[courts] request success', {
@@ -640,6 +729,7 @@ export async function fetchCourtsInRegion(
       return {
         ok: true,
         courts: result.courts,
+        discoveries: result.discoveries,
         fromCache: false,
         emptyDiag: result.emptyDiag,
       };

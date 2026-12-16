@@ -21,7 +21,7 @@ import { Colors, Fonts, FontSize, Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
 import { useGames } from '@/context/GamesContext';
 import { DEFAULT_REGION } from '@/data/mock';
-import { filterCourtsByQuery } from '@/data/overpassCourts';
+import { courtFromCredibleDiscovery, filterCourtsByQuery } from '@/data/overpassCourts';
 import { useCourtAddresses } from '@/hooks/useCourtAddresses';
 import { useMapCourts } from '@/hooks/useMapCourts';
 import type { Court, Game } from '@/types';
@@ -60,6 +60,7 @@ export default function MapScreen() {
   const { getGamesForCourt, joinGame } = useGames();
   const [query, setQuery] = useState('');
   const [selectedCourt, setSelectedCourt] = useState<Court | null>(null);
+  const [selectedUnverified, setSelectedUnverified] = useState(false);
   const [locationStatus, setLocationStatus] = useState<LocationStatus>('pending');
   const [userCoord, setUserCoord] = useState<{ latitude: number; longitude: number } | null>(
     null
@@ -81,6 +82,7 @@ export default function MapScreen() {
 
   const {
     courts,
+    discoveries,
     loading,
     error,
     zoomedOut,
@@ -102,12 +104,24 @@ export default function MapScreen() {
 
   // Keep sheet / Create Game address in sync as reverse-geocode resolves.
   useEffect(() => {
-    if (!selectedCourt) return;
+    if (!selectedCourt || selectedUnverified) return;
     const updated = courtsWithAddresses.find((c) => c.id === selectedCourt.id);
     if (updated && updated.address !== selectedCourt.address) {
       setSelectedCourt(updated);
     }
-  }, [courtsWithAddresses, selectedCourt]);
+  }, [courtsWithAddresses, selectedCourt, selectedUnverified]);
+
+  useEffect(() => {
+    if (!selectedUnverified || !selectedCourt) return;
+    if (courts.some((court) => court.id === selectedCourt.id)) {
+      setSelectedUnverified(false);
+      return;
+    }
+    if (!discoveries.some((discovery) => discovery.id === selectedCourt.id)) {
+      setSelectedCourt(null);
+      setSelectedUnverified(false);
+    }
+  }, [courts, discoveries, selectedCourt, selectedUnverified]);
 
   useEffect(() => {
     let cancelled = false;
@@ -201,6 +215,7 @@ export default function MapScreen() {
   );
 
   const focusCourt = (court: Court) => {
+    setSelectedUnverified(false);
     setSelectedCourt(resolveCourt(court));
     mapRef.current?.animateToRegion(
       {
@@ -215,6 +230,7 @@ export default function MapScreen() {
 
   const goCreate = (court?: Court) => {
     setSelectedCourt(null);
+    setSelectedUnverified(false);
     if (!court) {
       router.push('/(tabs)/create');
       return;
@@ -228,6 +244,7 @@ export default function MapScreen() {
         latitude: String(withAddress.latitude),
         longitude: String(withAddress.longitude),
         address: withAddress.address,
+        unverified: selectedUnverified ? '1' : '0',
       },
     });
   };
@@ -240,6 +257,7 @@ export default function MapScreen() {
       return;
     }
     setSelectedCourt(null);
+    setSelectedUnverified(false);
     Alert.alert('Joined Game', `You're in for ${game.courtName} at ${game.time}.`);
   };
 
@@ -290,10 +308,30 @@ export default function MapScreen() {
               }
               pinColor={count > 0 ? Colors.accent : Colors.textMuted}
               tracksViewChanges={false}
-              onPress={() => setSelectedCourt(resolveCourt(court))}
+              onPress={() => {
+                setSelectedUnverified(false);
+                setSelectedCourt(resolveCourt(court));
+              }}
             />
           );
         })}
+        {discoveries.map((discovery) => (
+          <Marker
+            key={`discovery-${discovery.id}`}
+            coordinate={{
+              latitude: discovery.latitude,
+              longitude: discovery.longitude,
+            }}
+            title={discovery.name}
+            description="Unverified"
+            pinColor={Colors.mapMarkerUnverified}
+            tracksViewChanges={false}
+            onPress={() => {
+              setSelectedUnverified(true);
+              setSelectedCourt(courtFromCredibleDiscovery(discovery));
+            }}
+          />
+        ))}
       </MapView>
 
       <View style={[styles.searchWrap, { top: insets.top + Spacing.sm }]}>
@@ -400,10 +438,16 @@ export default function MapScreen() {
         </Pressable>
       ) : null}
 
-      <BottomSheet visible={selectedCourt !== null} onClose={() => setSelectedCourt(null)}>
+      <BottomSheet
+        visible={selectedCourt !== null}
+        onClose={() => {
+          setSelectedCourt(null);
+          setSelectedUnverified(false);
+        }}>
         {selectedCourt ? (
           <CourtDetailContent
             court={selectedCourt}
+            unverified={selectedUnverified}
             games={courtGames}
             currentUserId={user?.id}
             onJoinGame={handleJoinGame}

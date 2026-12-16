@@ -7,6 +7,8 @@ import { openCourtDirections } from '@/utils/openDirections';
 
 type CourtDetailSheetProps = {
   court: Court;
+  /** Shown only for a credible discovery pin. Verified sheets omit it. */
+  unverified?: boolean;
   games: Game[];
   currentUserId?: string;
   onJoinGame: (game: Game) => void;
@@ -16,6 +18,7 @@ type CourtDetailSheetProps = {
 
 export function CourtDetailContent({
   court,
+  unverified = false,
   games,
   currentUserId,
   onJoinGame,
@@ -59,6 +62,8 @@ export function CourtDetailContent({
           </Text>
         </View>
       </View>
+
+      {unverified ? <Text style={styles.unverified}>Unverified</Text> : null}
 
       <Text style={styles.status}>
         {hasGames
@@ -108,6 +113,11 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     fontSize: FontSize.sm,
     lineHeight: 18,
+  },
+  unverified: {
+    color: Colors.textSecondary,
+    fontSize: FontSize.sm,
+    fontWeight: '700',
   },
   status: {
     color: Colors.accent,
