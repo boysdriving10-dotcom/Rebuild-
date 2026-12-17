@@ -3,6 +3,7 @@
  * Run: node --experimental-strip-types --test scripts/test-secure-store-session.mjs
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
 import {
@@ -276,6 +277,75 @@ test('a bloated slot index cannot block the next save or delete the active sessi
   assert.equal(typeof index, 'string');
   assert.ok(utf8Bytes(index) <= SECURE_STORE_VALUE_BYTES);
   assert.ok(JSON.parse(index).length <= 2);
+});
+
+test('importing the storage adapter does not construct TextDecoder', () => {
+  const moduleUrl = new URL('../src/lib/supabase.ts', import.meta.url).href;
+  const source = `
+    const RealTextDecoder = globalThis.TextDecoder;
+    globalThis.TextDecoder = class TextDecoder extends RealTextDecoder {
+      constructor(...args) {
+        const stack = new Error().stack ?? '';
+        if (stack.includes('/src/lib/supabase.ts')) {
+          throw new Error('TextDecoder was constructed by the storage adapter');
+        }
+        super(...args);
+      }
+    };
+    const {
+      SECURE_STORE_VALUE_BYTES,
+      createAuthStorage,
+      createSessionStorage,
+      splitUtf8ByBytes,
+    } = await import(${JSON.stringify(moduleUrl)});
+
+    globalThis.TextDecoder = function TextDecoder() {
+      throw new Error('TextDecoder was constructed');
+    };
+
+    const memory = new Map();
+    const store = {
+      async getItem(key) {
+        return memory.has(key) ? memory.get(key) : null;
+      },
+      async setItem(key, value) {
+        if (new TextEncoder().encode(value).length > SECURE_STORE_VALUE_BYTES) {
+          throw new Error('over byte limit');
+        }
+        memory.set(key, value);
+      },
+      async removeItem(key) {
+        memory.delete(key);
+      },
+    };
+    const sessions = createSessionStorage(store);
+    const value = ${JSON.stringify(`${'a'.repeat(2046)}😀${'é'.repeat(40)}`)};
+    await sessions.setItem('sb-test-auth-token', value);
+    if ((await sessions.getItem('sb-test-auth-token')) !== value) {
+      throw new Error('round trip failed');
+    }
+    const parts = splitUtf8ByBytes(value, SECURE_STORE_VALUE_BYTES);
+    if (parts.join('') !== value) throw new Error('split did not rejoin');
+    for (const part of parts) {
+      if (new TextEncoder().encode(part).length > SECURE_STORE_VALUE_BYTES) {
+        throw new Error('chunk exceeds the byte limit');
+      }
+    }
+    const auth = createAuthStorage({
+      getPlatform: () => 'ios',
+      secureStore: store,
+      getLocalStorage: () => undefined,
+    });
+    if ((await auth.getItem('sb-test-auth-token')) !== value) {
+      throw new Error('adapter read failed');
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '-e', source],
+    { encoding: 'utf8' }
+  );
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
 });
 
 test('web storage keeps one localStorage value and does not use SecureStore', async () => {

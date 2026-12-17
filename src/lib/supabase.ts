@@ -9,9 +9,6 @@ const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '';
  */
 export const SECURE_STORE_VALUE_BYTES = 2048;
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
-
 export type SessionKv = {
   getItem: (key: string) => Promise<string | null>;
   setItem: (key: string, value: string) => Promise<void>;
@@ -23,34 +20,50 @@ type SessionPointer = {
   slot: string;
 };
 
-/**
- * Split on UTF-8 character boundaries so each piece fits in one SecureStore item
- * and joining the pieces restores the original string.
- */
-export function splitUtf8ByBytes(value: string, maxBytes: number): string[] {
-  const bytes = textEncoder.encode(value);
-  if (bytes.length <= maxBytes) return [value];
-
-  const parts: string[] = [];
-  let start = 0;
-  while (start < bytes.length) {
-    let end = Math.min(start + maxBytes, bytes.length);
-    // Continuation bytes are 10xxxxxx. Land on the lead byte and keep that
-    // character for the next piece instead of cutting it in half.
-    while (end > start && end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
-      end -= 1;
-    }
-    if (end === start) {
-      throw new Error('SecureStore value contains a character larger than the byte limit.');
-    }
-    parts.push(textDecoder.decode(bytes.subarray(start, end)));
-    start = end;
-  }
-  return parts;
+/** UTF-8 size of one code point. Lone surrogates count as 3 bytes, matching TextEncoder. */
+function utf8Size(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1;
+  if (codePoint <= 0x7ff) return 2;
+  if (codePoint <= 0xffff) return 3;
+  return 4;
 }
 
 function byteLength(value: string): number {
-  return textEncoder.encode(value).length;
+  let total = 0;
+  for (const char of value) {
+    total += utf8Size(char.codePointAt(0) ?? 0);
+  }
+  return total;
+}
+
+/**
+ * Split on UTF-8 code-point boundaries so each piece fits in one SecureStore item
+ * and joining the pieces restores the original string.
+ * This does not construct TextDecoder. Hermes in Expo SDK 57 does not provide it,
+ * and Expo's polyfill is not guaranteed to have run when this module loads.
+ */
+export function splitUtf8ByBytes(value: string, maxBytes: number): string[] {
+  if (byteLength(value) <= maxBytes) return [value];
+
+  const parts: string[] = [];
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const char of value) {
+    const size = utf8Size(char.codePointAt(0) ?? 0);
+    if (size > maxBytes) {
+      throw new Error('SecureStore value contains a character larger than the byte limit.');
+    }
+    if (chunkBytes + size > maxBytes) {
+      parts.push(chunk);
+      chunk = char;
+      chunkBytes = size;
+    } else {
+      chunk += char;
+      chunkBytes += size;
+    }
+  }
+  if (chunk.length > 0) parts.push(chunk);
+  return parts;
 }
 
 function legacyChunkKey(key: string, index: number): string {
