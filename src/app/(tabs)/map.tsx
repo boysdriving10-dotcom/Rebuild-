@@ -20,6 +20,7 @@ import { BottomSheet } from '@/components/ui/BottomSheet';
 import { Colors, Fonts, FontSize, Radius, Spacing } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
 import { useGames } from '@/context/GamesContext';
+import { isMeaningfulMapRegionChange, shouldStartMapSearch } from '@/data/mapRegion';
 import { DEFAULT_REGION } from '@/data/mock';
 import { courtFromCredibleDiscovery, filterCourtsByQuery } from '@/data/overpassCourts';
 import { useCourtAddresses } from '@/hooks/useCourtAddresses';
@@ -28,20 +29,7 @@ import type { Court, Game } from '@/types';
 
 type LocationStatus = 'pending' | 'granted' | 'denied';
 
-/**
- * True when the user has panned or zoomed enough vs a baseline region.
- * Used so deny/GPS-failure does not search Brooklyn from tiny jitter or the initial camera.
- */
-export function isMeaningfulMapRegionChange(from: Region, to: Region): boolean {
-  const minCenterDelta = 0.002;
-  const centerMoved =
-    Math.abs(to.latitude - from.latitude) >= Math.max(from.latitudeDelta * 0.2, minCenterDelta) ||
-    Math.abs(to.longitude - from.longitude) >= Math.max(from.longitudeDelta * 0.2, minCenterDelta);
-  const zoomChanged =
-    Math.abs(to.latitudeDelta - from.latitudeDelta) >= from.latitudeDelta * 0.15 ||
-    Math.abs(to.longitudeDelta - from.longitudeDelta) >= from.longitudeDelta * 0.15;
-  return centerMoved || zoomChanged;
-}
+export { isMeaningfulMapRegionChange } from '@/data/mapRegion';
 
 /** Build and update identity for the temporary on-screen court diagnostic. */
 function mapBundleDiag(): string {
@@ -69,9 +57,6 @@ export default function MapScreen() {
   /** True after the first intentional court search has been started. */
   const [hasSearchedCourts, setHasSearchedCourts] = useState(false);
   const didCenterOnUser = useRef(false);
-  /** While pending, ignore MapView region events so Brooklyn initialRegion is not searched. */
-  const locationStatusRef = useRef<LocationStatus>(locationStatus);
-  locationStatusRef.current = locationStatus;
   /**
    * Court search via MapView region events is off until GPS centers the user,
    * or the user meaningfully pans/zooms after deny/GPS failure.
@@ -79,6 +64,8 @@ export default function MapScreen() {
   const allowRegionCourtSearchRef = useRef(false);
   /** Baseline for the first unlock after deny (Brooklyn initialRegion). */
   const lockedRegionBaselineRef = useRef<Region>(DEFAULT_REGION);
+  /** Last region that started a court search. Settling callbacks are compared to this. */
+  const lastSearchRegionRef = useRef<Region | null>(null);
 
   const {
     courts,
@@ -100,28 +87,35 @@ export default function MapScreen() {
   );
   const trimmedQuery = query.trim();
   const showSearchPanel = trimmedQuery.length > 0;
-  const courtGames = selectedCourt ? getGamesForCourt(selectedCourt.id) : [];
-
-  // Keep sheet / Create Game address in sync as reverse-geocode resolves.
-  useEffect(() => {
-    if (!selectedCourt || selectedUnverified) return;
-    const updated = courtsWithAddresses.find((c) => c.id === selectedCourt.id);
-    if (updated && updated.address !== selectedCourt.address) {
-      setSelectedCourt(updated);
+  const sheetSelection = useMemo(() => {
+    if (!selectedCourt) return null;
+    const verified =
+      courtsWithAddresses.find((court) => court.id === selectedCourt.id) ?? null;
+    const inVerified = courts.some((court) => court.id === selectedCourt.id);
+    if (selectedUnverified) {
+      if (inVerified) {
+        return { court: verified ?? selectedCourt, unverified: false as const };
+      }
+      if (discoveries.some((discovery) => discovery.id === selectedCourt.id)) {
+        return { court: selectedCourt, unverified: true as const };
+      }
+      return null;
     }
-  }, [courtsWithAddresses, selectedCourt, selectedUnverified]);
+    return { court: verified ?? selectedCourt, unverified: false as const };
+  }, [courts, courtsWithAddresses, discoveries, selectedCourt, selectedUnverified]);
 
-  useEffect(() => {
-    if (!selectedUnverified || !selectedCourt) return;
+  // Drop a stored unverified selection once it is verified or leaves the map.
+  // A verified selection stays open and reads its latest address from the derivation above.
+  if (selectedCourt && selectedUnverified) {
     if (courts.some((court) => court.id === selectedCourt.id)) {
       setSelectedUnverified(false);
-      return;
-    }
-    if (!discoveries.some((discovery) => discovery.id === selectedCourt.id)) {
+    } else if (!discoveries.some((discovery) => discovery.id === selectedCourt.id)) {
       setSelectedCourt(null);
       setSelectedUnverified(false);
     }
-  }, [courts, discoveries, selectedCourt, selectedUnverified]);
+  }
+
+  const courtGames = sheetSelection ? getGamesForCourt(sheetSelection.court.id) : [];
 
   useEffect(() => {
     let cancelled = false;
@@ -169,6 +163,7 @@ export default function MapScreen() {
       longitudeDelta: 0.04,
     };
     mapRef.current?.animateToRegion(region, 450);
+    lastSearchRegionRef.current = region;
     setHasSearchedCourts(true);
     onRegionChangeComplete(region);
   }, [mapReady, userCoord, onRegionChangeComplete]);
@@ -178,7 +173,7 @@ export default function MapScreen() {
 
   const handleRegionChangeComplete = useCallback(
     (region: Region) => {
-      if (locationStatusRef.current === 'pending') return;
+      if (locationStatus === 'pending') return;
 
       if (!allowRegionCourtSearchRef.current) {
         // Still locked (deny/GPS fail): ignore Brooklyn initial camera and tiny jitter.
@@ -188,10 +183,17 @@ export default function MapScreen() {
         allowRegionCourtSearchRef.current = true;
       }
 
+      // Compare with the last searched region, not the previous callback.
+      // An iOS settle can change the rounded bounds key without a real pan or zoom.
+      if (!shouldStartMapSearch(lastSearchRegionRef.current, region)) {
+        return;
+      }
+
+      lastSearchRegionRef.current = region;
       setHasSearchedCourts(true);
       onRegionChangeComplete(region);
     },
-    [onRegionChangeComplete]
+    [locationStatus, onRegionChangeComplete]
   );
 
   const recenter = useCallback(() => {
@@ -204,6 +206,7 @@ export default function MapScreen() {
       longitudeDelta: 0.04,
     };
     mapRef.current?.animateToRegion(region, 400);
+    lastSearchRegionRef.current = region;
     setHasSearchedCourts(true);
     onRegionChangeComplete(region);
   }, [userCoord, onRegionChangeComplete]);
@@ -244,7 +247,7 @@ export default function MapScreen() {
         latitude: String(withAddress.latitude),
         longitude: String(withAddress.longitude),
         address: withAddress.address,
-        unverified: selectedUnverified ? '1' : '0',
+        unverified: sheetSelection?.unverified ? '1' : '0',
       },
     });
   };
@@ -439,20 +442,20 @@ export default function MapScreen() {
       ) : null}
 
       <BottomSheet
-        visible={selectedCourt !== null}
+        visible={sheetSelection !== null}
         onClose={() => {
           setSelectedCourt(null);
           setSelectedUnverified(false);
         }}>
-        {selectedCourt ? (
+        {sheetSelection ? (
           <CourtDetailContent
-            court={selectedCourt}
-            unverified={selectedUnverified}
+            court={sheetSelection.court}
+            unverified={sheetSelection.unverified}
             games={courtGames}
             currentUserId={user?.id}
             onJoinGame={handleJoinGame}
-            onStartGame={() => goCreate(selectedCourt)}
-            onStartAnother={() => goCreate(selectedCourt)}
+            onStartGame={() => goCreate(sheetSelection.court)}
+            onStartAnother={() => goCreate(sheetSelection.court)}
           />
         ) : null}
       </BottomSheet>

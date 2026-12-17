@@ -10,6 +10,7 @@ import {
   getFallbackCourtsInBBox,
   mergeCourtsWithFallback,
 } from '../src/data/fallbackCourts.ts';
+import { isMeaningfulMapRegionChange } from '../src/data/mapRegion.ts';
 import { ingestCooldownBlock, createIngestCooldownBook, recordIngestCooldown, INGEST_COOLDOWN_MS } from '../src/services/courtIngestContract.ts';
 
 function shouldContinueAfterFailure({
@@ -616,18 +617,6 @@ test('empty HTTP 200 diag distinct from network failure diag', () => {
     'No courts found nearby [empty@overpass]'
   );
 });
-
-/** Mirrors map.tsx isMeaningfulMapRegionChange — keep thresholds in sync. */
-function isMeaningfulMapRegionChange(from, to) {
-  const minCenterDelta = 0.002;
-  const centerMoved =
-    Math.abs(to.latitude - from.latitude) >= Math.max(from.latitudeDelta * 0.2, minCenterDelta) ||
-    Math.abs(to.longitude - from.longitude) >= Math.max(from.longitudeDelta * 0.2, minCenterDelta);
-  const zoomChanged =
-    Math.abs(to.latitudeDelta - from.latitudeDelta) >= from.latitudeDelta * 0.15 ||
-    Math.abs(to.longitudeDelta - from.longitudeDelta) >= from.longitudeDelta * 0.15;
-  return centerMoved || zoomChanged;
-}
 
 const BROOKLYN = {
   latitude: 40.6782,

@@ -1,6 +1,6 @@
 import { StyleSheet, Text, View } from 'react-native';
 
-import { Colors, FontSize } from '@/constants/theme';
+import { Colors } from '@/constants/theme';
 
 type AvatarProps = {
   initials: string;

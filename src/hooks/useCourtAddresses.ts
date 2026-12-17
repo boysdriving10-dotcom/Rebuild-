@@ -25,16 +25,12 @@ export function useCourtAddresses(courts: Court[]): {
   courtsWithAddresses: Court[];
 } {
   const [resolvedById, setResolvedById] = useState<Record<string, string>>({});
-  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
-
-  const resolvedRef = useRef(resolvedById);
-  resolvedRef.current = resolvedById;
 
   const queuedIdsRef = useRef(new Set<string>());
   const queueRef = useRef<Court[]>([]);
   const pumpingRef = useRef(false);
 
-  const pump = useCallback(async () => {
+  const pump = useCallback(async function drainAddressQueue() {
     if (pumpingRef.current) return;
     pumpingRef.current = true;
 
@@ -42,12 +38,6 @@ export function useCourtAddresses(courts: Court[]): {
       while (queueRef.current.length > 0) {
         const court = queueRef.current.shift();
         if (!court) break;
-
-        setPendingIds((prev) => {
-          const next = new Set(prev);
-          next.add(court.id);
-          return next;
-        });
 
         const result = await reverseGeocode(court.latitude, court.longitude);
         const label = formatResolvedAddress(result) ?? ADDRESS_UNAVAILABLE;
@@ -57,11 +47,6 @@ export function useCourtAddresses(courts: Court[]): {
         }
 
         setResolvedById((prev) => ({ ...prev, [court.id]: label }));
-        setPendingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(court.id);
-          return next;
-        });
 
         if (queueRef.current.length > 0) {
           await delay(GEOCODE_GAP_MS);
@@ -72,7 +57,7 @@ export function useCourtAddresses(courts: Court[]): {
       // If courts were enqueued while we were finishing, start another pass.
       // Without this, those items stay queued forever ("Finding address...").
       if (queueRef.current.length > 0) {
-        void pump();
+        void drainAddressQueue();
       }
     }
   }, []);
@@ -82,7 +67,7 @@ export function useCourtAddresses(courts: Court[]): {
 
     for (const court of courts) {
       if (!needsReverseGeocode(court.address)) continue;
-      if (resolvedRef.current[court.id]) continue;
+      if (resolvedById[court.id]) continue;
       if (queuedIdsRef.current.has(court.id)) continue;
 
       queuedIdsRef.current.add(court.id);
@@ -93,7 +78,7 @@ export function useCourtAddresses(courts: Court[]): {
     if (enqueued) {
       void pump();
     }
-  }, [courts, pump]);
+  }, [courts, pump, resolvedById]);
 
   const courtsWithAddresses = useMemo(() => {
     return courts.map((court) => {
@@ -104,13 +89,9 @@ export function useCourtAddresses(courts: Court[]): {
         return { ...court, address: resolved };
       }
 
-      if (pendingIds.has(court.id) || queuedIdsRef.current.has(court.id)) {
-        return { ...court, address: FINDING_ADDRESS };
-      }
-
       return { ...court, address: FINDING_ADDRESS };
     });
-  }, [courts, resolvedById, pendingIds]);
+  }, [courts, resolvedById]);
 
   return { courtsWithAddresses };
 }

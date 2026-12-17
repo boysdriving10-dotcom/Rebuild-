@@ -71,44 +71,52 @@ export default function CreateGameScreen() {
 
   const courtUnverified = unverifiedFromParam(params.unverified);
 
-  const [resolvedAddress, setResolvedAddress] = useState<string | null>(null);
+  const needsAddressLookup =
+    selectedCourtFromParams != null &&
+    (selectedCourtFromParams.address === ADDRESS_UNAVAILABLE ||
+      selectedCourtFromParams.address === FINDING_ADDRESS);
+  const addressLookupKey = needsAddressLookup
+    ? `${selectedCourtFromParams.id}:${selectedCourtFromParams.latitude}:${selectedCourtFromParams.longitude}`
+    : null;
+  const [addressLookup, setAddressLookup] = useState<{ key: string; address: string } | null>(
+    null
+  );
+  const resolvedAddress =
+    addressLookupKey != null && addressLookup?.key === addressLookupKey && addressLookup.address
+      ? addressLookup.address
+      : null;
 
   // Finish reverse-geocode on Create if Map handed off before Nominatim returned.
+  // "Finding address..." is derived until this request settles, so the effect
+  // does not write state before the response arrives.
   useEffect(() => {
-    if (!selectedCourtFromParams) {
-      setResolvedAddress(null);
-      return;
-    }
-    const current = selectedCourtFromParams.address;
-    if (current !== ADDRESS_UNAVAILABLE && current !== FINDING_ADDRESS) {
-      setResolvedAddress(null);
-      return;
-    }
-
+    if (!addressLookupKey || !selectedCourtFromParams) return;
     let cancelled = false;
-    setResolvedAddress(FINDING_ADDRESS);
+    const latitude = selectedCourtFromParams.latitude;
+    const longitude = selectedCourtFromParams.longitude;
 
-    (async () => {
-      const result = await reverseGeocode(
-        selectedCourtFromParams.latitude,
-        selectedCourtFromParams.longitude
-      );
+    void (async () => {
+      const result = await reverseGeocode(latitude, longitude);
       if (cancelled) return;
-      setResolvedAddress(formatResolvedAddress(result) ?? ADDRESS_UNAVAILABLE);
+      setAddressLookup({
+        key: addressLookupKey,
+        address: formatResolvedAddress(result) ?? ADDRESS_UNAVAILABLE,
+      });
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [selectedCourtFromParams]);
+  }, [addressLookupKey, selectedCourtFromParams]);
 
   const selectedCourt: Court | null = useMemo(() => {
     if (!selectedCourtFromParams) return null;
-    if (resolvedAddress) {
-      return { ...selectedCourtFromParams, address: resolvedAddress };
-    }
-    return selectedCourtFromParams;
-  }, [selectedCourtFromParams, resolvedAddress]);
+    if (!needsAddressLookup) return selectedCourtFromParams;
+    return {
+      ...selectedCourtFromParams,
+      address: resolvedAddress ?? FINDING_ADDRESS,
+    };
+  }, [selectedCourtFromParams, needsAddressLookup, resolvedAddress]);
 
   const [date, setDate] = useState<(typeof DATE_OPTIONS)[number]>('Today');
   const [time, setTime] = useState<(typeof TIME_OPTIONS)[number]>('6:00 PM');

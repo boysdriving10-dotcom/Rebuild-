@@ -267,7 +267,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     [publishDiag, syncDiscoveriesToVerified]
   );
 
-  const runSearch = useCallback(async (region: Region, opts?: { force?: boolean }) => {
+  const runSearch = useCallback(async function searchRegion(region: Region, opts?: { force?: boolean }) {
     regionRef.current = region;
 
     if (isRegionTooZoomedOut(region)) {
@@ -441,7 +441,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       const pendingKey = getBoundsCacheKey(regionToBBox(pendingAfterDb));
       if (pendingKey !== justKey) {
         pendingRegionRef.current = null;
-        void runSearch(pendingAfterDb);
+        void searchRegion(pendingAfterDb);
         return;
       }
       pendingRegionRef.current = null;
@@ -546,7 +546,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     if (pending) {
       const pendingKey = getBoundsCacheKey(regionToBBox(pending));
       if (pendingKey !== justKey) {
-        void runSearch(pending);
+        void searchRegion(pending);
       }
     }
   }, [applyVerifiedToMap, commitLayer, publishCoolDiag, publishDiag, syncDiscoveriesToVerified]);

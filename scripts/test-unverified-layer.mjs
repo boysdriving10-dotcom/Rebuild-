@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { mergeCourtsWithFallback } from '../src/data/fallbackCourts.ts';
+import { shouldStartMapSearch } from '../src/data/mapRegion.ts';
 import {
   __resetOverpassCourtsTestState,
   fetchCourtsInRegion,
@@ -228,4 +229,58 @@ test('verified paint does not add discoveries; they arrive on the later event', 
     discovered.discoveries.map((discovery) => discovery.id),
     ['osm-node-2']
   );
+});
+
+test('an insignificant camera correction preserves discoveries; a meaningful move clears them', () => {
+  const searched = {
+    latitude: 40.6949,
+    longitude: -73.99,
+    latitudeDelta: 0.04,
+    longitudeDelta: 0.04,
+  };
+  // 0.0002 degrees flips the rounded bounds key (south 40.67 → 40.68) but is
+  // far below the 0.008 center threshold for a 0.04 latitude span.
+  const settling = { ...searched, latitude: searched.latitude + 0.0002 };
+  const step = { ...searched, latitude: searched.latitude + 0.005 };
+  const accumulated = { ...searched, latitude: searched.latitude + 0.01 };
+
+  const searchedKey = getBoundsCacheKey(regionToBBox(searched));
+  const settlingKey = getBoundsCacheKey(regionToBBox(settling));
+  const accumulatedKey = getBoundsCacheKey(regionToBBox(accumulated));
+  assert.notEqual(searchedKey, settlingKey);
+  assert.notEqual(searchedKey, accumulatedKey);
+
+  const showing = {
+    searchKey: searchedKey,
+    discoveries: [matching, nearby],
+  };
+
+  assert.equal(shouldStartMapSearch(searched, settling), false);
+  assert.equal(shouldStartMapSearch(searched, step), false);
+  // The second step is tiny versus the previous callback, but meaningful versus the last search.
+  assert.equal(shouldStartMapSearch(step, accumulated), false);
+  assert.equal(shouldStartMapSearch(searched, accumulated), true);
+  assert.equal(shouldStartMapSearch(null, settling), true);
+
+  const afterSettle = shouldStartMapSearch(searched, settling)
+    ? reduceUnverifiedLayer(showing, { type: 'region', key: settlingKey })
+    : showing;
+  assert.equal(afterSettle, showing);
+  assert.deepEqual(
+    afterSettle.discoveries.map((discovery) => discovery.id),
+    ['osm-node-1', 'osm-node-2']
+  );
+
+  const ingested = reduceUnverifiedLayer(afterSettle, {
+    type: 'verified-refreshed',
+    verifiedIds: ['osm-node-1'],
+  });
+  assert.deepEqual(
+    ingested.discoveries.map((discovery) => discovery.id),
+    ['osm-node-2']
+  );
+
+  const moved = reduceUnverifiedLayer(ingested, { type: 'region', key: accumulatedKey });
+  assert.equal(moved.searchKey, accumulatedKey);
+  assert.deepEqual(moved.discoveries, []);
 });
