@@ -23,9 +23,15 @@ import { useGames } from '@/context/GamesContext';
 import { isMeaningfulMapRegionChange, shouldStartMapSearch } from '@/data/mapRegion';
 import { DEFAULT_REGION } from '@/data/mock';
 import { courtFromCredibleDiscovery, filterCourtsByQuery } from '@/data/overpassCourts';
+import { shouldShowNoCourtsNearbyHint } from '@/data/unverifiedLayer';
 import { useCourtAddresses } from '@/hooks/useCourtAddresses';
 import { useMapCourts } from '@/hooks/useMapCourts';
 import type { Court, Game } from '@/types';
+import {
+  shouldShowCourtLoadingIndicator,
+  shouldShowMapDiagnosticsOverlay,
+  shouldShowMapErrorBar,
+} from '@/utils/mapReleaseUi';
 
 type LocationStatus = 'pending' | 'granted' | 'denied';
 
@@ -71,6 +77,7 @@ export default function MapScreen() {
     courts,
     discoveries,
     loading,
+    discovering,
     error,
     zoomedOut,
     diag,
@@ -265,9 +272,21 @@ export default function MapScreen() {
   };
 
   const bundleLine = mapBundleDiag();
-  const emptyOnScreen =
-    hasSearchedCourts && !loading && !error && !zoomedOut && courts.length === 0;
-  const screenLine = `len=${courts.length} empty=${emptyOnScreen ? 1 : 0} searched=${hasSearchedCourts ? 1 : 0} load=${loading ? 1 : 0} zoom=${zoomedOut ? 1 : 0} err=${error ? 1 : 0}`;
+  const emptyOnScreen = shouldShowNoCourtsNearbyHint({
+    hasSearchedCourts,
+    loading,
+    discovering,
+    error,
+    zoomedOut,
+    verifiedCount: courts.length,
+    discoveryCount: discoveries.length,
+  });
+  const screenLine = `len=${courts.length} empty=${emptyOnScreen ? 1 : 0} searched=${hasSearchedCourts ? 1 : 0} load=${loading ? 1 : 0} disc=${discovering ? 1 : 0} zoom=${zoomedOut ? 1 : 0} err=${error ? 1 : 0}`;
+  const showDiagnosticsOverlay = shouldShowMapDiagnosticsOverlay(
+    typeof __DEV__ !== 'undefined' && __DEV__
+  );
+  const showCourtLoadingIndicator = shouldShowCourtLoadingIndicator({ loading, discovering });
+  const showMapErrorBar = shouldShowMapErrorBar({ error, loading, discovering, zoomedOut });
 
   useEffect(() => {
     console.log(`[courts-diag] bundle ${bundleLine}`);
@@ -389,7 +408,7 @@ export default function MapScreen() {
         </View>
       ) : null}
 
-      {error && !loading && !zoomedOut ? (
+      {showMapErrorBar ? (
         <View style={styles.errorBar}>
           <Text style={styles.errorText}>{error}</Text>
           <Pressable onPress={retry} hitSlop={8} accessibilityRole="button">
@@ -398,7 +417,7 @@ export default function MapScreen() {
         </View>
       ) : null}
 
-      {hasSearchedCourts && !loading && !error && !zoomedOut && courts.length === 0 ? (
+      {emptyOnScreen ? (
         <View style={styles.hintBar}>
           <View>
             <Text style={styles.hintText}>No courts found nearby</Text>
@@ -407,7 +426,7 @@ export default function MapScreen() {
         </View>
       ) : null}
 
-      {loading ? (
+      {showCourtLoadingIndicator ? (
         <View style={styles.loadingPill} pointerEvents="none">
           <ActivityIndicator color={Colors.accent} size="small" />
           <View>
@@ -417,20 +436,22 @@ export default function MapScreen() {
         </View>
       ) : null}
 
-      <View
-        pointerEvents="none"
-        style={[
-          styles.diag,
-          { bottom: Math.max(insets.bottom, 4), right: locationStatus === 'granted' && userCoord ? 64 : 8 },
-        ]}>
-        <Text style={styles.diagText}>
-          {bundleLine}
-          {'\n'}
-          {screenLine}
-          {'\n'}
-          {diag || 'diag: waiting'}
-        </Text>
-      </View>
+      {showDiagnosticsOverlay ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.diag,
+            { bottom: Math.max(insets.bottom, 4), right: locationStatus === 'granted' && userCoord ? 64 : 8 },
+          ]}>
+          <Text style={styles.diagText}>
+            {bundleLine}
+            {'\n'}
+            {screenLine}
+            {'\n'}
+            {diag || 'diag: waiting'}
+          </Text>
+        </View>
+      ) : null}
 
       {locationStatus === 'granted' && userCoord ? (
         <Pressable
@@ -602,7 +623,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.sm,
     position: 'absolute',
-    zIndex: 8,
+    zIndex: 13,
   },
   loadingText: {
     color: Colors.text,

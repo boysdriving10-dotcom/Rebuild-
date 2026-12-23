@@ -9,12 +9,14 @@ import {
   getCachedCourts,
   getCachedDiscoveries,
   isRegionTooZoomedOut,
+  OVERPASS_BUSY_ERROR,
   regionToBBox,
   withCourtLoadDiag,
   type BBox,
   type CredibleDiscovery,
 } from '@/data/overpassCourts';
 import {
+  isCurrentSearchOwner,
   reduceUnverifiedLayer,
   regionRequestedDuringVerifiedFetch,
   type UnverifiedLayerEvent,
@@ -186,6 +188,8 @@ export type MapCourtsState = {
   /** Credible Overpass discoveries. Never merged into `courts`. */
   discoveries: CredibleDiscovery[];
   loading: boolean;
+  /** True while signed-in Overpass discovery is running for the current search. */
+  discovering: boolean;
   error: string | null;
   zoomedOut: boolean;
   /** Temporary on-screen trace. Court ids and rounded coordinates only. */
@@ -200,6 +204,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
   const [courts, setCourts] = useState<Court[]>([]);
   const [discoveries, setDiscoveries] = useState<CredibleDiscovery[]>([]);
   const [loading, setLoading] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [zoomedOut, setZoomedOut] = useState(false);
   const [diag, setDiag] = useState('');
@@ -273,6 +278,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     if (isRegionTooZoomedOut(region)) {
       setZoomedOut(true);
       setError(null);
+      setDiscovering(false);
       commitLayer({ type: 'cleared' });
       const line = `src=zoom box=${diagBox(regionToBBox(region))}`;
       publishDiag(line);
@@ -353,8 +359,10 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     }
 
     const searchId = ++searchIdRef.current;
+    const ownsSearch = () => isCurrentSearchOwner(searchId, searchIdRef.current);
     loadingRef.current = true;
     setLoading(true);
+    setDiscovering(false);
     // Clear error only when starting a fresh attempt with nothing on the map yet.
     // Keep success UI if markers are already showing (avoids Retry flash from follow-ups).
     if (courtsRef.current.length === 0) {
@@ -389,8 +397,11 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     if (fetchAborted) {
       const line = diagOnScreen(diagFetchRef.current, 'apply=-');
       publishDiag(line);
-      loadingRef.current = false;
-      setLoading(false);
+      if (ownsSearch()) {
+        loadingRef.current = false;
+        setLoading(false);
+        setDiscovering(false);
+      }
       return;
     }
 
@@ -429,8 +440,10 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     }
 
     // End primary loading so the map is usable before optional discovery.
-    loadingRef.current = false;
-    setLoading(false);
+    if (ownsSearch()) {
+      loadingRef.current = false;
+      setLoading(false);
+    }
 
     const justKey = getBoundsCacheKey(bbox);
 
@@ -454,10 +467,21 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
       const mayIngest = await canIngestDiscoveredCourts();
 
       if (shouldAttemptCourtDiscovery(mayIngest) && searchStillCurrent()) {
-        const discovery = await fetchCourtsInRegion(region, {
-          signal: controller.signal,
-          force: opts?.force,
-        });
+        if (ownsSearch()) setDiscovering(true);
+        let discovery: Awaited<ReturnType<typeof fetchCourtsInRegion>>;
+        try {
+          discovery = await fetchCourtsInRegion(region, {
+            signal: controller.signal,
+            force: opts?.force,
+          });
+        } catch {
+          discovery = {
+            ok: false,
+            error: 'Could not load courts. Check your connection and try again.',
+          };
+        } finally {
+          if (ownsSearch()) setDiscovering(false);
+        }
 
         if (discovery.ok && searchStillCurrent()) {
           commitLayer({
@@ -531,11 +555,16 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
           }
         } else if (!discovery.ok && discovery.skippedCooldown && searchStillCurrent()) {
           publishCoolDiag('overpass');
-        } else if (__DEV__ && !discovery.ok && discovery.error !== 'Request cancelled.') {
-          console.log('[courts] Overpass discovery failed — keeping verified courts', {
-            error: discovery.error,
-            diag: discovery.diag,
-          });
+          setError(OVERPASS_BUSY_ERROR);
+        } else if (!discovery.ok && discovery.error !== 'Request cancelled.' && searchStillCurrent()) {
+          // Keep verified pins, but do not report a failed search as "no courts".
+          setError(showDiag ? withCourtLoadDiag(discovery.error, discovery.diag) : discovery.error);
+          if (__DEV__) {
+            console.log('[courts] Overpass discovery failed — keeping verified courts', {
+              error: discovery.error,
+              diag: discovery.diag,
+            });
+          }
         }
       }
     }
@@ -587,6 +616,7 @@ export function useMapCourts(_initialRegion: Region): MapCourtsState {
     courts,
     discoveries,
     loading,
+    discovering,
     error,
     zoomedOut,
     diag,

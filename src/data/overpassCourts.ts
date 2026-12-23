@@ -24,10 +24,22 @@ const OVERPASS_ENDPOINTS = [
 
 /** Client abort. Matches the Overpass `[timeout:20]` so a slow mirror can finish. */
 const REQUEST_TIMEOUT_MS = 20_000;
-/** One attempt per configured mirror (total attempts = 1 + MAX_RETRIES). */
-const MAX_RETRIES = OVERPASS_ENDPOINTS.length - 1;
 /** Pause before switching mirrors. Flat — these are different servers, not a busy retry. */
 const RETRY_BASE_DELAY_MS = 300;
+/**
+ * If the current Overpass request is still running after this delay, start one
+ * hedge request to the next independent service. Fast responses stay sequential.
+ */
+export const OVERPASS_HEDGE_DELAY_MS = 2_000;
+/** At most two Overpass requests in flight for one search. */
+export const OVERPASS_MAX_CONCURRENT = 2;
+/** How long a non-empty success keeps a service in the preferred tier. */
+export const OVERPASS_SERVICE_SUCCESS_FRESH_MS = 5 * 60 * 1000;
+export const OVERPASS_DEPRIORITIZE_TIMEOUT_MS = 90_000;
+export const OVERPASS_DEPRIORITIZE_NETWORK_MS = 30_000;
+export const OVERPASS_DEPRIORITIZE_HTTP_MS = 60_000;
+export const OVERPASS_DEPRIORITIZE_INVALID_JSON_MS = 60_000;
+export const OVERPASS_DEPRIORITIZE_REPEAT_FAILURE_MS = 120_000;
 /** After a failed Overpass sequence, skip network calls for this bounds key. */
 export const OVERPASS_COOLDOWN_MS = 45_000;
 /**
@@ -37,7 +49,7 @@ export const OVERPASS_COOLDOWN_MS = 45_000;
  * the previous response was already ingested.
  */
 export const OVERPASS_DISCOVERY_REFRESH_MS = 2 * 60 * 1000;
-const OVERPASS_BUSY_ERROR =
+export const OVERPASS_BUSY_ERROR =
   'Court service is busy. Tap retry or pan the map to try again.';
 
 /**
@@ -481,6 +493,186 @@ export function overpassHostLabel(endpoint: string): OverpassHostLabel {
 }
 
 /**
+ * Shared Overpass services. private.coffee and kumi.systems currently resolve
+ * to the same addresses; overpass-api.de and lz4 are the same cluster.
+ */
+export type OverpassServiceId = 'fr' | 'mailru' | 'private-coffee' | 'overpass-api-de';
+
+export function overpassServiceId(endpoint: string): OverpassServiceId {
+  const host = overpassHostLabel(endpoint);
+  if (host === 'private' || host === 'kumi') return 'private-coffee';
+  if (host === 'overpass' || host === 'lz4') return 'overpass-api-de';
+  if (host === 'mailru') return 'mailru';
+  return 'fr';
+}
+
+export function isSameOverpassService(a: string, b: string): boolean {
+  return overpassServiceId(a) === overpassServiceId(b);
+}
+
+/** True when a hedge or replacement request may start without sharing a service. */
+export function canStartOverlappingOverpassHost(options: {
+  candidate: string;
+  inFlightEndpoints: readonly string[];
+  attemptedEndpoints: readonly string[];
+}): boolean {
+  if (options.attemptedEndpoints.includes(options.candidate)) return false;
+  if (options.inFlightEndpoints.length >= OVERPASS_MAX_CONCURRENT) return false;
+  return !options.inFlightEndpoints.some((endpoint) =>
+    isSameOverpassService(endpoint, options.candidate)
+  );
+}
+
+export function shouldStartOverpassHedge(options: {
+  elapsedMs: number;
+  inFlightCount: number;
+  hasWinner: boolean;
+}): boolean {
+  if (options.hasWinner) return false;
+  if (options.inFlightCount <= 0) return false;
+  if (options.inFlightCount >= OVERPASS_MAX_CONCURRENT) return false;
+  return options.elapsedMs >= OVERPASS_HEDGE_DELAY_MS;
+}
+
+export type OverpassFailureKind = 'timeout' | 'network' | 'http' | 'invalid_json';
+
+type OverpassServiceHealth = {
+  lastSuccessAt: number | null;
+  lastLatencyMs: number | null;
+  consecutiveFailures: number;
+  deprioritizedUntil: number;
+};
+
+const overpassServiceHealth = new Map<OverpassServiceId, OverpassServiceHealth>();
+
+function readServiceHealth(service: OverpassServiceId): OverpassServiceHealth {
+  return (
+    overpassServiceHealth.get(service) ?? {
+      lastSuccessAt: null,
+      lastLatencyMs: null,
+      consecutiveFailures: 0,
+      deprioritizedUntil: 0,
+    }
+  );
+}
+
+function deprioritizeWindowMs(kind: OverpassFailureKind, consecutiveFailures: number): number {
+  if (consecutiveFailures >= 2) return OVERPASS_DEPRIORITIZE_REPEAT_FAILURE_MS;
+  if (kind === 'timeout') return OVERPASS_DEPRIORITIZE_TIMEOUT_MS;
+  if (kind === 'network') return OVERPASS_DEPRIORITIZE_NETWORK_MS;
+  if (kind === 'invalid_json') return OVERPASS_DEPRIORITIZE_INVALID_JSON_MS;
+  return OVERPASS_DEPRIORITIZE_HTTP_MS;
+}
+
+export function recordOverpassServiceSuccess(
+  endpoint: string,
+  latencyMs: number,
+  nowMs: number = Date.now()
+): void {
+  overpassServiceHealth.set(overpassServiceId(endpoint), {
+    lastSuccessAt: nowMs,
+    lastLatencyMs: Math.max(0, latencyMs),
+    consecutiveFailures: 0,
+    deprioritizedUntil: 0,
+  });
+}
+
+export function recordOverpassServiceFailure(
+  endpoint: string,
+  kind: OverpassFailureKind,
+  nowMs: number = Date.now()
+): void {
+  const service = overpassServiceId(endpoint);
+  const previous = readServiceHealth(service);
+  const consecutiveFailures = previous.consecutiveFailures + 1;
+  overpassServiceHealth.set(service, {
+    lastSuccessAt: previous.lastSuccessAt,
+    lastLatencyMs: previous.lastLatencyMs,
+    consecutiveFailures,
+    deprioritizedUntil: nowMs + deprioritizeWindowMs(kind, consecutiveFailures),
+  });
+}
+
+export function overpassFailureKindFromDiag(diag?: string): OverpassFailureKind {
+  if (!diag) return 'network';
+  if (diag.startsWith('timeout@')) return 'timeout';
+  if (diag.startsWith('invalid_json@')) return 'invalid_json';
+  if (diag.startsWith('HTTP ')) return 'http';
+  return 'network';
+}
+
+function servicePreference(
+  service: OverpassServiceId,
+  nowMs: number
+): { tier: number; latencyMs: number; failures: number } {
+  const health = readServiceHealth(service);
+  if (health.deprioritizedUntil > nowMs) {
+    return {
+      tier: 2,
+      latencyMs: health.lastLatencyMs ?? Number.POSITIVE_INFINITY,
+      failures: health.consecutiveFailures,
+    };
+  }
+  if (
+    health.lastSuccessAt != null &&
+    nowMs - health.lastSuccessAt < OVERPASS_SERVICE_SUCCESS_FRESH_MS &&
+    service !== 'overpass-api-de'
+  ) {
+    return {
+      tier: 0,
+      latencyMs: health.lastLatencyMs ?? Number.POSITIVE_INFINITY,
+      failures: 0,
+    };
+  }
+  return {
+    tier: 1,
+    latencyMs: Number.POSITIVE_INFINITY,
+    failures: 0,
+  };
+}
+
+/** Default first-launch order. Health ranking never changes this cold-start list. */
+export function getDefaultOverpassEndpointOrder(): readonly string[] {
+  return OVERPASS_ENDPOINTS;
+}
+
+export function getRankedOverpassEndpoints(nowMs: number = Date.now()): string[] {
+  return OVERPASS_ENDPOINTS.map((endpoint, index) => ({ endpoint, index }))
+    .sort((left, right) => {
+      const leftPref = servicePreference(overpassServiceId(left.endpoint), nowMs);
+      const rightPref = servicePreference(overpassServiceId(right.endpoint), nowMs);
+      if (leftPref.tier !== rightPref.tier) return leftPref.tier - rightPref.tier;
+      if (leftPref.latencyMs !== rightPref.latencyMs) return leftPref.latencyMs - rightPref.latencyMs;
+      if (leftPref.failures !== rightPref.failures) return leftPref.failures - rightPref.failures;
+      return left.index - right.index;
+    })
+    .map((item) => item.endpoint);
+}
+
+function nextOverpassEndpointIndex(
+  attempted: ReadonlySet<number>,
+  inFlightEndpoints: readonly string[],
+  nowMs: number = Date.now()
+): number | null {
+  const attemptedEndpoints = [...attempted].map((index) => OVERPASS_ENDPOINTS[index]);
+  const ranked = getRankedOverpassEndpoints(nowMs);
+  for (const candidate of ranked) {
+    const index = OVERPASS_ENDPOINTS.indexOf(candidate as (typeof OVERPASS_ENDPOINTS)[number]);
+    if (index < 0 || attempted.has(index)) continue;
+    if (
+      canStartOverlappingOverpassHost({
+        candidate,
+        inFlightEndpoints,
+        attemptedEndpoints,
+      })
+    ) {
+      return index;
+    }
+  }
+  return null;
+}
+
+/**
  * Safe production diagnostic token (no coords, URLs, bodies, or secrets).
  * Examples: `HTTP 406@lz4`, `timeout@overpass`, `empty@fr`.
  */
@@ -642,7 +834,15 @@ export function shouldContinueAfterFailure(options: {
  * A non-empty success is cached only for OVERPASS_DISCOVERY_REFRESH_MS. That
  * does not mean the area is fully mapped; the next search after the window
  * hits the network again even if those ids were already ingested.
- * Empty Overpass successes are returned but not cached, so fallback can still apply.
+ * Empty Overpass successes continue to the next mirror. A valid empty result is
+ * returned only after every endpoint has been tried, and empty lists are not cached.
+ * If a request is still running after OVERPASS_HEDGE_DELAY_MS, one hedge request
+ * may start against a different service. Aliases of the same service never run
+ * together. The first non-empty list wins, and the other in-flight request is aborted.
+ * After the first search in a session, recently successful independent services
+ * are preferred and recently failed services are tried later. Cold start keeps
+ * the default order. The overpass-api.de cluster stays in its later default
+ * position unless every independent service is currently deprioritized.
  */
 export async function fetchCourtsInRegion(
   region: Region,
@@ -691,55 +891,223 @@ export async function fetchCourtsInRegion(
   const startedAt = Date.now();
   let lastError = 'Could not load courts. Check your connection and try again.';
   let lastDiag: string | undefined;
+  let lastEmpty:
+    | { courts: Court[]; discoveries: CredibleDiscovery[]; emptyDiag?: string }
+    | null = null;
 
   if (isDevLog()) {
     console.log('[courts] search started', { force: !!options?.force });
   }
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  type InFlightAttempt = {
+    index: number;
+    endpoint: string;
+    controller: AbortController;
+    startedAt: number;
+    promise: Promise<{ index: number; result: AttemptResult }>;
+  };
+
+  const attempted = new Set<number>();
+  const inFlight = new Map<number, InFlightAttempt>();
+  const emptyByIndex = new Map<
+    number,
+    { courts: Court[]; discoveries: CredibleDiscovery[]; emptyDiag?: string }
+  >();
+  let winner: {
+    index: number;
+    courts: Court[];
+    discoveries: CredibleDiscovery[];
+  } | null = null;
+  let startedAny = false;
+  let fillReadyAt = Number.POSITIVE_INFINITY;
+
+  const inFlightEndpoints = () => [...inFlight.values()].map((item) => item.endpoint);
+
+  const abortInFlight = () => {
+    for (const item of inFlight.values()) item.controller.abort();
+  };
+
+  const settleInFlight = async () => {
+    await Promise.allSettled([...inFlight.values()].map((item) => item.promise));
+    inFlight.clear();
+  };
+
+  const cancelledResult = async (): Promise<FetchCourtsResult> => {
+    abortInFlight();
+    await settleInFlight();
+    return { ok: false, error: 'Request cancelled.' };
+  };
+
+  const startAttempt = (index: number) => {
+    const endpoint = OVERPASS_ENDPOINTS[index];
+    attempted.add(index);
+    startedAny = true;
+    const controller = new AbortController();
+    const onSearchAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onSearchAbort, { once: true });
+    if (options?.signal?.aborted) controller.abort();
+    const promise = fetchOnce(endpoint, query, controller.signal).then((result) => ({
+      index,
+      result,
+    }));
+    inFlight.set(index, {
+      index,
+      endpoint,
+      controller,
+      startedAt: Date.now(),
+      promise,
+    });
+    if (isDevLog()) {
+      console.log('[courts] Overpass attempt started', {
+        host: overpassHostLabel(endpoint),
+        inFlight: inFlight.size,
+      });
+    }
+  };
+
+  const startNextIfReady = (requireFillDelay: boolean) => {
+    if (winner || options?.signal?.aborted) return false;
+    if (inFlight.size >= OVERPASS_MAX_CONCURRENT) return false;
+    if (requireFillDelay && Date.now() < fillReadyAt) return false;
+    const nextIndex = nextOverpassEndpointIndex(attempted, inFlightEndpoints());
+    if (nextIndex == null) return false;
+    startAttempt(nextIndex);
+    return true;
+  };
+
+  const abortRace = options?.signal
+    ? new Promise<'abort'>((resolve) => {
+        if (options.signal?.aborted) {
+          resolve('abort');
+          return;
+        }
+        options.signal?.addEventListener('abort', () => resolve('abort'), { once: true });
+      })
+    : null;
+
+  while (!winner) {
     if (options?.signal?.aborted) {
-      return { ok: false, error: 'Request cancelled.' };
+      return await cancelledResult();
     }
 
-    if (attempt > 0) {
-      await sleep(RETRY_BASE_DELAY_MS);
-      if (options?.signal?.aborted) {
-        return { ok: false, error: 'Request cancelled.' };
+    if (inFlight.size === 0) {
+      const nextIndex = nextOverpassEndpointIndex(attempted, []);
+      if (nextIndex == null) break;
+      if (startedAny) {
+        const remainingFillMs = Number.isFinite(fillReadyAt)
+          ? fillReadyAt - Date.now()
+          : RETRY_BASE_DELAY_MS;
+        const waitMs = Math.max(RETRY_BASE_DELAY_MS, remainingFillMs);
+        if (waitMs > 0) await sleep(waitMs);
+        if (options?.signal?.aborted) return await cancelledResult();
+      }
+      startAttempt(nextIndex);
+      fillReadyAt = Number.POSITIVE_INFINITY;
+      continue;
+    }
+
+    const oldestElapsed = Math.max(
+      ...[...inFlight.values()].map((item) => Date.now() - item.startedAt)
+    );
+    if (
+      shouldStartOverpassHedge({
+        elapsedMs: oldestElapsed,
+        inFlightCount: inFlight.size,
+        hasWinner: false,
+      })
+    ) {
+      startNextIfReady(false);
+    } else if (inFlight.size < OVERPASS_MAX_CONCURRENT) {
+      startNextIfReady(true);
+    }
+
+    type RaceResult =
+      | { type: 'done'; index: number; result: AttemptResult }
+      | { type: 'hedge' }
+      | { type: 'fill' }
+      | { type: 'abort' };
+
+    const racers: Promise<RaceResult>[] = [...inFlight.values()].map((item) =>
+      item.promise.then((value) => ({ type: 'done' as const, ...value }))
+    );
+
+    if (
+      inFlight.size < OVERPASS_MAX_CONCURRENT &&
+      nextOverpassEndpointIndex(attempted, inFlightEndpoints()) != null
+    ) {
+      const hedgeWaitMs = Math.max(0, OVERPASS_HEDGE_DELAY_MS - oldestElapsed);
+      if (hedgeWaitMs > 0) {
+        racers.push(sleep(hedgeWaitMs).then(() => ({ type: 'hedge' as const })));
+      }
+      const fillWaitMs = Math.max(0, fillReadyAt - Date.now());
+      if (Number.isFinite(fillWaitMs) && fillWaitMs > 0) {
+        racers.push(sleep(fillWaitMs).then(() => ({ type: 'fill' as const })));
       }
     }
 
-    const endpoint = OVERPASS_ENDPOINTS[attempt % OVERPASS_ENDPOINTS.length];
-    const result = await fetchOnce(endpoint, query, options?.signal);
+    if (abortRace) {
+      racers.push(abortRace.then(() => ({ type: 'abort' as const })));
+    }
+
+    const raced = await Promise.race(racers);
+
+    if (raced.type === 'abort' || options?.signal?.aborted) {
+      return await cancelledResult();
+    }
+
+    if (raced.type === 'hedge' || raced.type === 'fill') {
+      continue;
+    }
+
+    const finishedAttempt = inFlight.get(raced.index);
+    const attemptLatencyMs = finishedAttempt
+      ? Date.now() - finishedAttempt.startedAt
+      : 0;
+    inFlight.delete(raced.index);
+    const endpoint = OVERPASS_ENDPOINTS[raced.index];
+    const result = raced.result;
+
+    if (!result.ok && result.error === 'Request cancelled.') {
+      if (options?.signal?.aborted) return await cancelledResult();
+      continue;
+    }
 
     if (result.ok) {
-      overpassCooldownUntilByKey.delete(boundsKey);
-      // Do not cache empty lists — keeps fallback available on the next pass.
-      if (result.courts.length > 0) {
-        setCachedCourts(region, result.courts, result.discoveries);
-      }
-      if (isDevLog()) {
-        console.log('[courts] request success', {
-          durationMs: Date.now() - startedAt,
-          resultCount: result.courts.length,
-          attempt: attempt + 1,
-          host: overpassHostLabel(endpoint),
-          empty: result.courts.length === 0,
+      // A valid empty list is not proof the area has no courts. Try the next mirror.
+      if (result.courts.length === 0) {
+        emptyByIndex.set(raced.index, {
+          courts: result.courts,
+          discoveries: result.discoveries,
+          emptyDiag: result.emptyDiag,
         });
+        if (isDevLog()) {
+          console.log('[courts] empty Overpass list — trying next mirror', {
+            durationMs: Date.now() - startedAt,
+            attempt: raced.index + 1,
+            host: overpassHostLabel(endpoint),
+          });
+        }
+        fillReadyAt = Date.now() + RETRY_BASE_DELAY_MS;
+        continue;
       }
-      return {
-        ok: true,
+
+      winner = {
+        index: raced.index,
         courts: result.courts,
         discoveries: result.discoveries,
-        fromCache: false,
-        emptyDiag: result.emptyDiag,
       };
+      recordOverpassServiceSuccess(endpoint, attemptLatencyMs);
+      abortInFlight();
+      await settleInFlight();
+      break;
     }
 
     lastError = result.error;
     lastDiag = result.diag;
+    recordOverpassServiceFailure(endpoint, overpassFailureKindFromDiag(result.diag));
     if (isDevLog()) {
       console.log('[courts] attempt failed', {
-        attempt: attempt + 1,
+        attempt: raced.index + 1,
         host: overpassHostLabel(endpoint),
         error: result.error,
         diag: result.diag,
@@ -748,22 +1116,61 @@ export async function fetchCourtsInRegion(
       });
     }
 
-    const cancelled =
-      result.error === 'Request cancelled.' || !!options?.signal?.aborted;
-    if (cancelled) {
-      return { ok: false, error: 'Request cancelled.' };
-    }
-
     if (
       !shouldContinueAfterFailure({
         retryable: result.retryable,
         cancelled: false,
-        attemptIndex: attempt,
+        attemptIndex: raced.index,
         endpointCount: OVERPASS_ENDPOINTS.length,
       })
     ) {
+      abortInFlight();
+      await settleInFlight();
       break;
     }
+
+    fillReadyAt = Date.now() + RETRY_BASE_DELAY_MS;
+  }
+
+  if (winner) {
+    if (options?.signal?.aborted) {
+      return { ok: false, error: 'Request cancelled.' };
+    }
+    overpassCooldownUntilByKey.delete(boundsKey);
+    setCachedCourts(region, winner.courts, winner.discoveries);
+    if (isDevLog()) {
+      console.log('[courts] request success', {
+        durationMs: Date.now() - startedAt,
+        resultCount: winner.courts.length,
+        attempt: winner.index + 1,
+        host: overpassHostLabel(OVERPASS_ENDPOINTS[winner.index]),
+        empty: false,
+      });
+    }
+    return {
+      ok: true,
+      courts: winner.courts,
+      discoveries: winner.discoveries,
+      fromCache: false,
+    };
+  }
+
+  if (emptyByIndex.size > 0) {
+    const lastEmptyIndex = Math.max(...emptyByIndex.keys());
+    lastEmpty = emptyByIndex.get(lastEmptyIndex) ?? null;
+  }
+
+  // Every mirror answered, and none had usable courts. Keep the empty success
+  // uncached so fallback can still apply, and do not start a failure cooldown.
+  if (lastEmpty) {
+    overpassCooldownUntilByKey.delete(boundsKey);
+    return {
+      ok: true,
+      courts: lastEmpty.courts,
+      discoveries: lastEmpty.discoveries,
+      fromCache: false,
+      emptyDiag: lastEmpty.emptyDiag,
+    };
   }
 
   // Do not cool down on cancel — only this bounds key, after a real failure.
@@ -781,10 +1188,16 @@ export async function fetchCourtsInRegion(
   return { ok: false, error: lastError, diag: lastDiag };
 }
 
-/** Test-only: clear in-memory cache + cooldown between cases. */
+/** Test-only: clear in-memory cache, cooldown, and service health between cases. */
 export function __resetOverpassCourtsTestState(): void {
   courtsCache.clear();
   overpassCooldownUntilByKey.clear();
+  overpassServiceHealth.clear();
+}
+
+/** Test-only: drop cached court lists while keeping service health. */
+export function __clearOverpassCourtsCacheForTests(): void {
+  courtsCache.clear();
 }
 
 /** Street-suffix tokens ignored so "66 Aberdeen Dr" can match "Aberdeen". */

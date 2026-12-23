@@ -1,3 +1,4 @@
+import DateTimePicker from '@expo/ui/community/datetime-picker';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
@@ -24,9 +25,20 @@ import {
 } from '@/hooks/useCourtAddresses';
 import type { Court } from '@/types';
 import { scheduledDateFromOption } from '@/utils/gameDate';
+import {
+  PRESET_GAME_TIMES,
+  clampGameTimeLabel,
+  defaultGameTimeLabel,
+  formatGameTimeLabel,
+  isPresetGameTime,
+  isScheduledGameInPast,
+  snapDateToFiveMinutes,
+  timeLabelToDateOnDay,
+  type DateOption,
+} from '@/utils/gameTime';
 
 const DATE_OPTIONS = ['Today', 'Tomorrow', 'This Weekend'] as const;
-const TIME_OPTIONS = ['4:00 PM', '5:00 PM', '6:00 PM', '7:00 PM', '8:00 PM', '9:00 PM'] as const;
+const TIME_OPTIONS = PRESET_GAME_TIMES;
 
 function paramString(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0]?.trim() ?? '';
@@ -118,9 +130,51 @@ export default function CreateGameScreen() {
     };
   }, [selectedCourtFromParams, needsAddressLookup, resolvedAddress]);
 
-  const [date, setDate] = useState<(typeof DATE_OPTIONS)[number]>('Today');
-  const [time, setTime] = useState<(typeof TIME_OPTIONS)[number]>('6:00 PM');
+  const [date, setDate] = useState<DateOption>('Today');
+  const [time, setTime] = useState(() => defaultGameTimeLabel('Today'));
+  const [timeSource, setTimeSource] = useState<'preset' | 'custom'>(() =>
+    isPresetGameTime(defaultGameTimeLabel('Today')) ? 'preset' : 'custom'
+  );
+  const [customTime, setCustomTime] = useState<string | null>(() => {
+    const initial = defaultGameTimeLabel('Today');
+    return isPresetGameTime(initial) ? null : initial;
+  });
+  const [showCustomPicker, setShowCustomPicker] = useState(false);
   const [maxPlayers, setMaxPlayers] = useState(10);
+
+  const scheduledIsoDate = scheduledDateFromOption(date);
+  const pickerValue =
+    timeLabelToDateOnDay(scheduledIsoDate, time) ?? snapDateToFiveMinutes(new Date());
+  const pickerMinimumDate = useMemo(
+    () => (date === 'Today' ? new Date() : undefined),
+    [date, showCustomPicker]
+  );
+
+  const applyTimeSelection = (nextLabel: string, source: 'preset' | 'custom') => {
+    const clamped = clampGameTimeLabel(date, nextLabel);
+    setTime(clamped);
+    if (source === 'custom' || !isPresetGameTime(clamped)) {
+      setTimeSource('custom');
+      setCustomTime(clamped);
+      return;
+    }
+    setTimeSource('preset');
+    setShowCustomPicker(false);
+  };
+
+  useEffect(() => {
+    if (!isScheduledGameInPast(date, time)) return;
+    const next = defaultGameTimeLabel(date);
+    if (next === time || isScheduledGameInPast(date, next)) return;
+    setTime(next);
+    if (isPresetGameTime(next)) {
+      setTimeSource('preset');
+      setShowCustomPicker(false);
+    } else {
+      setTimeSource('custom');
+      setCustomTime(next);
+    }
+  }, [date, time]);
 
   const onCreate = async () => {
     if (!user) {
@@ -129,6 +183,10 @@ export default function CreateGameScreen() {
     }
     if (!selectedCourt) {
       Alert.alert('Pick a court', 'Open the Map tab and choose a court first.');
+      return;
+    }
+    if (isScheduledGameInPast(date, time)) {
+      Alert.alert('Pick a future time', 'Games cannot be scheduled in the past.');
       return;
     }
 
@@ -141,7 +199,7 @@ export default function CreateGameScreen() {
         courtLongitude: selectedCourt.longitude,
         courtAddress: selectedCourt.address,
         courtUnverified,
-        date: scheduledDateFromOption(date),
+        date: scheduledIsoDate,
         time,
         maxPlayers,
         isPublic: true,
@@ -222,19 +280,60 @@ export default function CreateGameScreen() {
           <Field label="Time">
             <View style={styles.chipRow}>
               {TIME_OPTIONS.map((option) => {
-                const selected = option === time;
+                const selected = timeSource === 'preset' && option === time;
+                const unavailable = isScheduledGameInPast(date, option);
                 return (
                   <Pressable
                     key={option}
-                    onPress={() => setTime(option)}
-                    style={[styles.chip, selected && styles.chipSelected]}>
-                    <Text style={[styles.chipText, selected && styles.chipTextSelected]}>
+                    disabled={unavailable}
+                    onPress={() => applyTimeSelection(option, 'preset')}
+                    style={[
+                      styles.chip,
+                      selected && styles.chipSelected,
+                      unavailable && styles.chipDisabled,
+                    ]}>
+                    <Text
+                      style={[
+                        styles.chipText,
+                        selected && styles.chipTextSelected,
+                        unavailable && styles.chipTextDisabled,
+                      ]}>
                       {option}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
+            <Pressable
+              onPress={() => {
+                const next = customTime ?? clampGameTimeLabel(date, time);
+                applyTimeSelection(next, 'custom');
+                setShowCustomPicker(true);
+              }}
+              style={[styles.customTimeButton, timeSource === 'custom' && styles.chipSelected]}>
+              <Text
+                style={[
+                  styles.chipText,
+                  timeSource === 'custom' && styles.chipTextSelected,
+                ]}>
+                {timeSource === 'custom' ? time : 'Custom Time'}
+              </Text>
+            </Pressable>
+            {showCustomPicker ? (
+              <DateTimePicker
+                value={pickerValue}
+                mode="time"
+                display="spinner"
+                accentColor={Colors.accent}
+                themeVariant="dark"
+                minimumDate={pickerMinimumDate}
+                onValueChange={(_event, selectedDate) => {
+                  const snapped = snapDateToFiveMinutes(selectedDate);
+                  applyTimeSelection(formatGameTimeLabel(snapped), 'custom');
+                }}
+                style={styles.customTimePicker}
+              />
+            ) : null}
           </Field>
 
           <Field label="Max Players">
@@ -365,6 +464,24 @@ const styles = StyleSheet.create({
   },
   chipTextSelected: {
     color: Colors.white,
+  },
+  chipDisabled: {
+    opacity: 0.4,
+  },
+  chipTextDisabled: {
+    color: Colors.textMuted,
+  },
+  customTimeButton: {
+    alignItems: 'center',
+    backgroundColor: Colors.surfaceElevated,
+    borderColor: Colors.border,
+    borderRadius: Radius.full,
+    borderWidth: 1,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.sm,
+  },
+  customTimePicker: {
+    alignSelf: 'stretch',
   },
   submit: {
     marginTop: Spacing.sm,

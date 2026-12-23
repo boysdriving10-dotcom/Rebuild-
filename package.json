@@ -52,7 +52,9 @@
     "test:court-loading": "node --experimental-strip-types --test scripts/test-court-loading.mjs scripts/test-discovery-cooldown.mjs scripts/test-credible-discoveries.mjs scripts/test-unverified-layer.mjs",
     "test:upsert-courts": "node --experimental-strip-types --test scripts/test-upsert-discovered-courts.mjs",
     "test:ingest-contract": "node --experimental-strip-types --test scripts/test-ingest-contract.mjs",
-    "test:games": "node --experimental-strip-types --test scripts/test-game-unverified.mjs"
+    "test:games": "node --experimental-strip-types --test scripts/test-game-unverified.mjs",
+    "test:game-time": "node --experimental-strip-types --test scripts/test-game-time.mjs",
+    "test:map-release-ui": "node --experimental-strip-types --test scripts/test-map-release-ui.mjs"
   },
   "private": true
 }

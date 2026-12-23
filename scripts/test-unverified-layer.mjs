@@ -14,9 +14,11 @@ import {
   regionToBBox,
 } from '../src/data/overpassCourts.ts';
 import {
+  isCurrentSearchOwner,
   reduceUnverifiedLayer,
   regionRequestedDuringVerifiedFetch,
   separateCourtLayers,
+  shouldShowNoCourtsNearbyHint,
   suppressDiscoveriesByVerifiedId,
 } from '../src/data/unverifiedLayer.ts';
 
@@ -283,4 +285,33 @@ test('an insignificant camera correction preserves discoveries; a meaningful mov
   const moved = reduceUnverifiedLayer(ingested, { type: 'region', key: accumulatedKey });
   assert.equal(moved.searchKey, accumulatedKey);
   assert.deepEqual(moved.discoveries, []);
+});
+
+test('empty hint stays hidden while discovery is running or after a failure', () => {
+  const base = {
+    hasSearchedCourts: true,
+    loading: false,
+    discovering: false,
+    error: null,
+    zoomedOut: false,
+    verifiedCount: 0,
+    discoveryCount: 0,
+  };
+
+  assert.equal(shouldShowNoCourtsNearbyHint({ ...base, discovering: true }), false);
+  assert.equal(shouldShowNoCourtsNearbyHint({ ...base, loading: true }), false);
+  assert.equal(
+    shouldShowNoCourtsNearbyHint({
+      ...base,
+      error: 'Could not load courts. Check your connection and try again.',
+    }),
+    false
+  );
+  assert.equal(shouldShowNoCourtsNearbyHint({ ...base, discoveryCount: 2 }), false);
+  assert.equal(shouldShowNoCourtsNearbyHint(base), true);
+});
+
+test('an older search cannot clear a newer search busy state', () => {
+  assert.equal(isCurrentSearchOwner(4, 4), true);
+  assert.equal(isCurrentSearchOwner(4, 5), false);
 });

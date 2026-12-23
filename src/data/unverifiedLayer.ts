@@ -80,6 +80,38 @@ export function regionRequestedDuringVerifiedFetch(
  * Verified map pins come only from mergeCourtsWithFallback.
  * Discoveries are returned beside that list and never added to it.
  */
+/**
+ * Empty-map hint. Discovery must finish first, and gray pins count as courts
+ * on screen even when the verified list is empty.
+ */
+export function shouldShowNoCourtsNearbyHint(options: {
+  hasSearchedCourts: boolean;
+  loading: boolean;
+  discovering: boolean;
+  error: string | null;
+  zoomedOut: boolean;
+  verifiedCount: number;
+  discoveryCount: number;
+}): boolean {
+  return (
+    options.hasSearchedCourts &&
+    !options.loading &&
+    !options.discovering &&
+    !options.error &&
+    !options.zoomedOut &&
+    options.verifiedCount === 0 &&
+    options.discoveryCount === 0
+  );
+}
+
+/**
+ * Loading and discovery flags belong to the search that started them.
+ * An older search must not clear a newer search's busy state.
+ */
+export function isCurrentSearchOwner(searchId: number, currentSearchId: number): boolean {
+  return searchId === currentSearchId;
+}
+
 export function separateCourtLayers(
   existing: Court[],
   verified: Court[],
